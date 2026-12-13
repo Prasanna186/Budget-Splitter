@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f7f3">
+  <title>Budget Splitter</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#" aria-label="Budget Splitter home">
+        <span class="brand-mark">B</span><span>budget<span class="brand-light">split</span></span>
+      </a>
+      <div class="workspace-label">WORKSPACE</div>
+      <button class="side-link active" id="nav-trips"><span class="nav-icon">▦</span>My trips</button>
+      <div class="sidebar-bottom">
+        <div class="help-card"><span class="help-icon">✳</span><strong>Good trips, clear tabs.</strong><p>Track shared costs and settle up without the mental math.</p></div>
+        <button class="side-link" id="settings-button"><span class="nav-icon">⚙</span>Connection settings</button>
+        <div class="connection-state"><span class="status-dot"></span><span id="connection-label">Connecting…</span></div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div class="breadcrumb"><span>Workspace</span><span class="crumb-divider">/</span><strong id="crumb-current">My trips</strong></div>
+        <div class="top-actions"><span class="today-label" id="today-label"></span><button class="avatar" title="Connection settings" id="avatar-settings">P</button></div>
+      </header>
+
+      <section id="dashboard-view" class="page-view">
+        <div class="welcome-row">
+          <div><div class="eyebrow"><span class="eyebrow-star">✳</span> SPEND TOGETHER, STRESS LESS</div><h1>Your trips, <span class="heading-accent">in balance.</span></h1><p class="page-subtitle">Every shared expense, one clear place. No awkward IOUs.</p></div>
+          <button class="button button-primary" id="new-trip-button"><span class="button-plus">＋</span> New trip</button>
+        </div>
+        <div class="metric-grid">
+          <article class="metric-card"><div class="metric-top"><span class="metric-label">YOUR TRIPS</span><span class="metric-icon lilac">↗</span></div><strong class="metric-value" id="metric-trips">—</strong><span class="metric-foot">Trips in your workspace</span></article>
+          <article class="metric-card"><div class="metric-top"><span class="metric-label">EXPENSES LOGGED</span><span class="metric-icon mint">↗</span></div><strong class="metric-value" id="metric-spend">—</strong><span class="metric-foot">Across all saved trips</span></article>
+          <article class="metric-card"><div class="metric-top"><span class="metric-label">SUGGESTED TRANSFERS</span><span class="metric-icon peach">↔</span></div><strong class="metric-value" id="metric-settle">—</strong><span class="metric-foot">People who still need to settle</span></article>
+        </div>
+        <div class="section-heading"><div><h2>Recent trips</h2><p>Your shared plans at a glance</p></div><button class="text-button" id="refresh-button">↻ Refresh</button></div>
+        <div id="trip-grid" class="trip-grid"></div>
+        <div id="empty-state" class="empty-state hidden"><div class="empty-illustration"><span>↗</span><i>·</i><b>＋</b></div><h3>Your next adventure starts here</h3><p>Create a trip, invite your friends, and keep every shared expense in one place.</p><button class="button button-primary" id="empty-create-button">Create your first trip <span>→</span></button></div>
+      </section>
+
+      <section id="trip-view" class="page-view hidden">
+        <button class="back-link" id="back-to-trips">← All trips</button>
+        <div class="trip-title-row"><div class="trip-heading"><div class="trip-emoji" id="trip-emoji">✈</div><div><div class="trip-kicker">TRIP WORKSPACE</div><h1 id="trip-name-heading">Trip</h1><p class="page-subtitle" id="trip-meta"></p></div></div><div class="trip-actions"><button class="button button-secondary" id="add-person-button">＋ Add person</button><button class="button button-secondary" id="export-button">↓ Export CSV</button><button class="button button-primary" id="add-expense-button">＋ Add expense</button></div></div>
+        <div class="tab-bar" role="tablist"><button class="tab active" data-tab="overview">Overview</button><button class="tab" data-tab="expenses">Expenses <span class="tab-count" id="expense-count">0</span></button><button class="tab" data-tab="budget">Budget</button><button class="tab" data-tab="settlements">Settlements</button></div>
+        <div id="tab-overview" class="tab-panel"></div>
+        <div id="tab-expenses" class="tab-panel hidden"></div>
+        <div id="tab-budget" class="tab-panel hidden"></div>
+        <div id="tab-settlements" class="tab-panel hidden"></div>
+      </section>
+      <footer class="app-footer"><span>Made for the memories, not the math.</span><span>Budget Splitter <b>·</b> Shared spending, sorted.</span></footer>
+    </main>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <dialog class="modal" id="connection-dialog">
+    <form method="dialog" class="modal-card" id="connection-form">
+      <button class="modal-close" value="cancel" aria-label="Close">×</button><div class="modal-symbol">⌁</div><div class="eyebrow">CONNECT TO YOUR SERVER</div><h2>One quick connection</h2><p class="modal-copy">Enter the shared server URL and access token. Your token stays in this browser tab.</p>
+      <label>Server address<input id="server-url" type="url" placeholder="https://your-server.example" required></label>
+      <label>Shared access token<input id="server-token" type="password" autocomplete="off" placeholder="Paste your bearer token" required></label>
+      <div class="modal-error" id="connection-error"></div><button class="button button-primary button-wide" id="connect-button" value="default">Connect <span>→</span></button>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="trip-dialog">
+    <form method="dialog" class="modal-card" id="trip-form">
+      <button class="modal-close" value="cancel" aria-label="Close">×</button><div class="modal-symbol green">✈</div><div class="eyebrow">START SOMETHING GOOD</div><h2>Create a new trip</h2><p class="modal-copy">Set up your group space. You can add more people later.</p>
+      <label>Trip name<input id="trip-name-input" type="text" placeholder="e.g. Weekend in Kyoto" required maxlength="80"></label>
+      <label>People <span class="label-hint">Separate names with commas</span><input id="trip-people-input" type="text" placeholder="e.g. Alex, Jordan, Sam" required></label>
+      <label>Trip currency<input id="trip-currency-input" type="text" value="USD" maxlength="3" required></label>
+      <div class="modal-error" id="trip-error"></div><button class="button button-primary button-wide" id="create-trip-submit" value="default">Create trip <span>→</span></button>
+    </form>
+  </dialog>
+
+  <dialog class="modal modal-large" id="expense-dialog">
+    <form method="dialog" class="modal-card" id="expense-form">
+      <button class="modal-close" value="cancel" aria-label="Close">×</button><div class="modal-symbol green">↗</div><div class="eyebrow">KEEP THE TAB CLEAR</div><h2 id="expense-dialog-title">Add an expense</h2><p class="modal-copy">Add the details and choose how to split it.</p>
+      <div class="form-grid"><label class="span-two">What was it for?<input id="expense-description" required maxlength="120" placeholder="Dinner at the little place"></label>
+        <label>Amount<input id="expense-amount" required type="number" min="0.01" step="0.01" placeholder="0.00"></label>
+        <label>Currency<input id="expense-currency" required maxlength="3"></label>
+        <label>Paid by<select id="expense-payer" required></select></label>
+        <label>Category<select id="expense-category"><option value="food">Food</option><option value="accommodation">Accommodation</option><option value="transport">Transport</option><option value="activities">Activities</option><option value="groceries">Groceries</option><option value="shopping">Shopping</option><option value="other">Other</option></select></label>
+        <label>Date<input id="expense-date" type="date" required></label>
+        <label id="exchange-rate-wrap" class="hidden">Rate to trip currency<input id="expense-rate" type="number" min="0.000001" step="any" placeholder="1 foreign unit = ?"></label>
+      </div>
+      <div class="split-box"><div class="split-head"><div><strong>Split with</strong><span class="split-caption">Choose who shares this cost</span></div><select id="split-mode"><option value="equal">Split equally</option><option value="custom">Set custom shares</option></select></div><div id="split-people" class="split-people"></div></div>
+      <label class="file-label">Receipt image <span class="label-hint">JPEG, PNG or WebP · up to 5 MB</span><input id="expense-receipt" type="file" accept="image/jpeg,image/png,image/webp"></label>
+      <label id="remove-receipt-wrap" class="check-label hidden"><input id="remove-receipt" type="checkbox"> Remove attached receipt</label>
+      <div class="modal-error" id="expense-error"></div><button class="button button-primary button-wide" id="save-expense-submit" value="default">Save expense <span>→</span></button>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="receipt-dialog">
+    <div class="modal-card receipt-card"><button class="modal-close" id="receipt-close" aria-label="Close">×</button><div class="eyebrow">RECEIPT</div><h2 id="receipt-caption">Expense receipt</h2><img id="receipt-image" alt="Expense receipt image"></div>
+  </dialog>
+
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

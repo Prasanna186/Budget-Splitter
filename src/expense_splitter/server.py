@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server import MCPServer
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 
 
 server = MCPServer("Trip Expense Splitter")
@@ -22,6 +26,7 @@ DATA_FILE = Path(os.environ.get("EXPENSE_SPLITTER_DATA", Path.home() / ".trip-ex
 _lock = threading.RLock()
 _IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 _MAX_RECEIPT_BYTES = 5 * 1024 * 1024
+_WEB_DIR = Path(__file__).resolve().parent / "web"
 _CATEGORIES = {"accommodation", "food", "transport", "activities", "shopping", "groceries", "other"}
 
 
@@ -583,7 +588,9 @@ class _BearerAuthMiddleware:
         self.token = token.encode("utf-8")
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
-        if scope["type"] == "http" and scope.get("path", "").startswith("/mcp"):
+        path = scope.get("path", "")
+        if scope["type"] == "http" and (path == "/mcp" or path.startswith("/mcp/")
+                                          or path == "/api" or path.startswith("/api/")):
             headers = dict(scope.get("headers", []))
             authorization = headers.get(b"authorization", b"")
             supplied = authorization.removeprefix(b"Bearer ")
@@ -595,6 +602,133 @@ class _BearerAuthMiddleware:
                 await send({"type": "http.response.body", "body": body})
                 return
         await self.app(scope, receive, send)
+
+
+def _api_error(exc: Exception) -> JSONResponse:
+    return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+async def _ui_index(request: Request) -> FileResponse:
+    return FileResponse(_WEB_DIR / "index.html")
+
+
+async def _api_trips(request: Request) -> JSONResponse:
+    if request.method == "GET":
+        return JSONResponse(list_trips())
+    try:
+        body = await request.json()
+        result = create_trip(body["name"], body["participants"], body.get("currency", "USD"))
+        return JSONResponse(result, status_code=201)
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_expenses(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    if request.method == "GET":
+        try:
+            return JSONResponse(list_expenses(trip_id))
+        except ValueError as exc:
+            return _api_error(exc)
+    try:
+        body = await request.json()
+        result = add_expense(trip_id=trip_id, **body)
+        return JSONResponse(result, status_code=201)
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_expense(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    expense_id = request.path_params["expense_id"]
+    if request.method == "DELETE":
+        try:
+            return JSONResponse(delete_expense(trip_id, expense_id))
+        except ValueError as exc:
+            return _api_error(exc)
+    try:
+        body = await request.json()
+        return JSONResponse(update_expense(trip_id, expense_id, **body))
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_receipt(request: Request) -> JSONResponse:
+    try:
+        result = get_receipt(request.path_params["trip_id"], request.path_params["expense_id"])
+        return JSONResponse(result)
+    except ValueError as exc:
+        return _api_error(exc)
+
+
+async def _api_balances(request: Request) -> JSONResponse:
+    try:
+        return JSONResponse(get_balances(request.path_params["trip_id"]))
+    except ValueError as exc:
+        return _api_error(exc)
+
+
+async def _api_budget(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    if request.method == "GET":
+        try:
+            return JSONResponse(get_budget_summary(trip_id))
+        except ValueError as exc:
+            return _api_error(exc)
+    try:
+        body = await request.json()
+        return JSONResponse(set_trip_budget(trip_id, body.get("amount"), body.get("category", "total")))
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_settlements(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    if request.method == "GET":
+        try:
+            return JSONResponse(list_settlements(trip_id))
+        except ValueError as exc:
+            return _api_error(exc)
+    try:
+        body = await request.json()
+        return JSONResponse(record_settlement(trip_id, **body), status_code=201)
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_participants(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    try:
+        if request.method == "POST":
+            body = await request.json()
+            return JSONResponse(add_participant(trip_id, body["name"]), status_code=201)
+        return JSONResponse(remove_participant(trip_id, request.path_params["name"]))
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_export(request: Request) -> JSONResponse:
+    try:
+        return JSONResponse(export_trip_csv(request.path_params["trip_id"]))
+    except ValueError as exc:
+        return _api_error(exc)
+
+
+def _web_routes() -> list[Any]:
+    return [
+        Route("/", _ui_index),
+        Mount("/assets", app=StaticFiles(directory=_WEB_DIR), name="assets"),
+        Route("/api/trips", _api_trips, methods=["GET", "POST"]),
+        Route("/api/trips/{trip_id:str}/expenses", _api_expenses, methods=["GET", "POST"]),
+        Route("/api/trips/{trip_id:str}/expenses/{expense_id:str}", _api_expense, methods=["PATCH", "DELETE"]),
+        Route("/api/trips/{trip_id:str}/expenses/{expense_id:str}/receipt", _api_receipt, methods=["GET"]),
+        Route("/api/trips/{trip_id:str}/balances", _api_balances, methods=["GET"]),
+        Route("/api/trips/{trip_id:str}/budget", _api_budget, methods=["GET", "PUT"]),
+        Route("/api/trips/{trip_id:str}/settlements", _api_settlements, methods=["GET", "POST"]),
+        Route("/api/trips/{trip_id:str}/participants", _api_participants, methods=["POST"]),
+        Route("/api/trips/{trip_id:str}/participants/{name:str}", _api_participants, methods=["DELETE"]),
+        Route("/api/trips/{trip_id:str}/export.csv", _api_export, methods=["GET"]),
+    ]
 
 
 def main() -> None:
@@ -612,7 +746,8 @@ def main() -> None:
     host = os.environ.get("EXPENSE_SPLITTER_HOST", "127.0.0.1")
     port = int(os.environ.get("EXPENSE_SPLITTER_PORT", "8000"))
     app = server.streamable_http_app(host=host, stateless_http=True,
-                                     max_request_body_size=8 * 1024 * 1024)
+                                     max_request_body_size=8 * 1024 * 1024,
+                                     custom_starlette_routes=_web_routes())
     app.add_middleware(_BearerAuthMiddleware, token=token)
     uvicorn.run(app, host=host, port=port)
 

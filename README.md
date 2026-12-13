@@ -43,6 +43,22 @@ Example local MCP client configuration (adjust the project path):
 }
 ```
 
+## Browser interface
+
+The project includes a responsive browser interface served by the same HTTP server as the MCP endpoint. Start the server in HTTP mode:
+
+```powershell
+$env:EXPENSE_SPLITTER_TRANSPORT = "streamable-http"
+$env:EXPENSE_SPLITTER_HOST = "127.0.0.1"
+$env:EXPENSE_SPLITTER_PORT = "8000"
+$env:EXPENSE_SPLITTER_TOKEN = "<random secret of at least 32 characters>"
+uv run python -m expense_splitter.server
+```
+
+Open `http://127.0.0.1:8000` and enter the server URL and shared token. The interface includes trip dashboards, expense entry and editing, equal/custom splits, receipt uploads, category and total budgets, balances, repayment history, participant management, and CSV export. The token is kept in the browser tab's session storage and sent only to the configured server. Browser API requests and MCP calls share the same JSON data file.
+
+The root page and static assets are public; every `/api/*` request and the MCP `/mcp` endpoint require the bearer token. Keep remote deployments behind HTTPS as described below.
+
 ## Share one data store across devices
 
 Run the same MCP server on a machine or hosting service reachable by all participants. Configure a persistent `EXPENSE_SPLITTER_DATA` path on that server, then set:
@@ -64,7 +80,7 @@ Each participant's MCP client connects to the same `https://your-host.example/mc
 | Tool | Purpose |
 | --- | --- |
 | `create_trip` | Create a trip and choose its reporting currency. |
-| `add_expense` | Add an expense with equal or custom shares, optional currency/rate, and optional base64 receipt image. |
+| `add_expense` | Add an expense with equal or custom shares, category/date, optional currency/rate, and optional base64 receipt image. |
 | `update_expense` | Change expense fields or replace/remove its receipt. If changing the amount, provide `shares` or `split_among` explicitly. |
 | `delete_expense` | Delete an expense and its receipt. |
 | `get_receipt` | Retrieve the stored base64 image and MIME type. |
