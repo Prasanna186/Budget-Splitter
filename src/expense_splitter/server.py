@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import base64
+import csv
+import io
 import hmac
 import json
 import os
 import re
 import threading
 import uuid
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -19,6 +22,27 @@ DATA_FILE = Path(os.environ.get("EXPENSE_SPLITTER_DATA", Path.home() / ".trip-ex
 _lock = threading.RLock()
 _IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 _MAX_RECEIPT_BYTES = 5 * 1024 * 1024
+_CATEGORIES = {"accommodation", "food", "transport", "activities", "shopping", "groceries", "other"}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _iso_date(value: str | None) -> str:
+    if value is None or not value.strip():
+        return date.today().isoformat()
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError as exc:
+        raise ValueError("Date must use YYYY-MM-DD format") from exc
+
+
+def _category(value: str) -> str:
+    category = value.strip().lower()
+    if category not in _CATEGORIES:
+        raise ValueError(f"Category must be one of: {', '.join(sorted(_CATEGORIES))}")
+    return category
 
 
 def _load() -> dict[str, Any]:
@@ -33,12 +57,20 @@ def _load() -> dict[str, Any]:
     # Upgrade files written by the first local-only starter version in memory.
     for trip in data["trips"].values():
         trip.setdefault("currency", "USD")
+        trip.setdefault("budget", {"total_minor": None, "categories_minor": {}})
+        trip.setdefault("payments", [])
         for expense in trip.get("expenses", []):
             expense.setdefault("currency", trip["currency"])
             expense.setdefault("trip_amount_minor", expense["amount_minor"])
             expense.setdefault("exchange_rate_to_trip", "1")
             expense.setdefault("trip_shares_minor", expense["shares_minor"].copy())
             expense.setdefault("receipt", None)
+            expense.setdefault("category", "other")
+            expense.setdefault("spent_on", date.today().isoformat())
+            expense.setdefault("created_at", _now())
+            expense.setdefault("updated_at", expense["created_at"])
+        for payment in trip["payments"]:
+            payment.setdefault("created_at", _now())
     return data
 
 
@@ -154,10 +186,11 @@ def _receipt_fields(receipt_base64: str | None, receipt_mime_type: str | None) -
 def _build_expense(trip: dict[str, Any], description: str, amount: str | int | float, paid_by: str,
                    split_among: list[str] | None, shares: dict[str, str | int | float] | None,
                    currency: str | None, exchange_rate_to_trip: str | int | float | None,
-                   receipt: dict[str, str] | None = None) -> dict[str, Any]:
+                   receipt: dict[str, str] | None = None, category: str = "other",
+                   spent_on: str | None = None) -> dict[str, Any]:
     expense_currency = _currency(currency or trip["currency"])
     amount_minor = _amount_to_minor_units(amount)
-    rate = _decimal(exchange_rate_to_trip or "1", "Exchange rate")
+    rate = _decimal(exchange_rate_to_trip if exchange_rate_to_trip is not None else "1", "Exchange rate")
     if rate <= 0:
         raise ValueError("Exchange rate must be greater than zero")
     if expense_currency == trip["currency"] and rate != 1:
@@ -179,11 +212,14 @@ def _build_expense(trip: dict[str, Any], description: str, amount: str | int | f
         first_person = next(iter(trip_shares_minor))
         trip_shares_minor[first_person] += residue
 
+    timestamp = _now()
     return {"id": str(uuid.uuid4()), "description": description.strip(),
             "amount_minor": amount_minor, "currency": expense_currency,
             "trip_amount_minor": converted_minor, "exchange_rate_to_trip": str(rate),
             "paid_by": _participant(trip, paid_by), "shares_minor": shares_minor,
-            "trip_shares_minor": trip_shares_minor, "receipt": receipt}
+            "trip_shares_minor": trip_shares_minor, "receipt": receipt,
+            "category": _category(category), "spent_on": _iso_date(spent_on),
+            "created_at": timestamp, "updated_at": timestamp}
 
 
 def _expense_view(expense: dict[str, Any], trip: dict[str, Any]) -> dict[str, Any]:
@@ -194,6 +230,10 @@ def _expense_view(expense: dict[str, Any], trip: dict[str, Any]) -> dict[str, An
                         for person, value in expense["shares_minor"].items()},
               "amount_in_trip_currency": _money(expense["trip_amount_minor"], trip["currency"]),
               "exchange_rate_to_trip": expense["exchange_rate_to_trip"],
+              "category": expense.get("category", "other"),
+              "spent_on": expense.get("spent_on"),
+              "created_at": expense.get("created_at"),
+              "updated_at": expense.get("updated_at"),
               "has_receipt": expense.get("receipt") is not None}
     return result
 
@@ -214,7 +254,9 @@ def create_trip(name: str, participants: list[str], currency: str = "USD") -> di
         data = _load()
         trip_id = str(uuid.uuid4())
         trip = {"id": trip_id, "name": trip_name, "currency": currency_code,
-                "participants": people, "expenses": []}
+                "participants": people, "expenses": [], "payments": [],
+                "budget": {"total_minor": None, "categories_minor": {}},
+                "created_at": _now()}
         data["trips"][trip_id] = trip
         _save(data)
     return {"trip_id": trip_id, "name": trip_name, "currency": currency_code,
@@ -222,11 +264,69 @@ def create_trip(name: str, participants: list[str], currency: str = "USD") -> di
 
 
 @server.tool()
+def add_participant(trip_id: str, name: str) -> dict[str, Any]:
+    """Add a participant to a trip. Existing expenses are not retroactively split with them."""
+    participant = name.strip()
+    if not participant:
+        raise ValueError("Participant name cannot be empty")
+    with _lock:
+        data = _load()
+        trip = _trip(data, trip_id)
+        if any(person.casefold() == participant.casefold() for person in trip["participants"]):
+            raise ValueError(f"'{participant}' is already a participant")
+        trip["participants"].append(participant)
+        _save(data)
+    return {"trip_id": trip_id, "participant": participant, "participants": trip["participants"]}
+
+
+@server.tool()
+def remove_participant(trip_id: str, name: str) -> dict[str, str]:
+    """Remove a participant only when no expense or settlement refers to them."""
+    with _lock:
+        data = _load()
+        trip = _trip(data, trip_id)
+        participant = _participant(trip, name)
+        referenced = any(expense["paid_by"] == participant or participant in expense["shares_minor"]
+                         for expense in trip["expenses"])
+        referenced = referenced or any(payment["paid_by"] == participant or payment["paid_to"] == participant
+                                       for payment in trip["payments"])
+        if referenced:
+            raise ValueError("Participant has recorded expenses or settlements; edit those entries first")
+        trip["participants"].remove(participant)
+        _save(data)
+    return {"trip_id": trip_id, "removed_participant": participant, "status": "removed"}
+
+
+@server.tool()
+def set_trip_budget(trip_id: str, amount: str | int | float | None,
+                    category: str = "total") -> dict[str, Any]:
+    """Set or clear a total or category budget in the trip's reporting currency."""
+    budget_category = category.strip().lower()
+    if budget_category != "total":
+        budget_category = _category(budget_category)
+    amount_minor = None if amount is None else _amount_to_minor_units(amount)
+    with _lock:
+        data = _load()
+        trip = _trip(data, trip_id)
+        budget = trip.setdefault("budget", {"total_minor": None, "categories_minor": {}})
+        if budget_category == "total":
+            budget["total_minor"] = amount_minor
+        elif amount_minor is None:
+            budget["categories_minor"].pop(budget_category, None)
+        else:
+            budget["categories_minor"][budget_category] = amount_minor
+        _save(data)
+    return {"trip_id": trip_id, "category": budget_category,
+            "budget": None if amount_minor is None else _money(amount_minor, trip["currency"])}
+
+
+@server.tool()
 def add_expense(trip_id: str, description: str, amount: str | int | float, paid_by: str,
                 split_among: list[str] | None = None,
                 shares: dict[str, str | int | float] | None = None,
                 currency: str | None = None, exchange_rate_to_trip: str | int | float | None = None,
-                receipt_base64: str | None = None, receipt_mime_type: str | None = None) -> dict[str, Any]:
+                receipt_base64: str | None = None, receipt_mime_type: str | None = None,
+                category: str = "other", spent_on: str | None = None) -> dict[str, Any]:
     """Add an expense with equal or custom shares, optional foreign currency, and optional base64 receipt image."""
     if not description.strip():
         raise ValueError("Expense description cannot be empty")
@@ -235,7 +335,7 @@ def add_expense(trip_id: str, description: str, amount: str | int | float, paid_
         data = _load()
         trip = _trip(data, trip_id)
         expense = _build_expense(trip, description, amount, paid_by, split_among, shares,
-                                 currency, exchange_rate_to_trip, receipt)
+                                 currency, exchange_rate_to_trip, receipt, category, spent_on)
         trip["expenses"].append(expense)
         _save(data)
     return _expense_view(expense, trip)
@@ -248,7 +348,8 @@ def update_expense(trip_id: str, expense_id: str, description: str | None = None
                    shares: dict[str, str | int | float] | None = None,
                    currency: str | None = None, exchange_rate_to_trip: str | int | float | None = None,
                    receipt_base64: str | None = None, receipt_mime_type: str | None = None,
-                   remove_receipt: bool = False) -> dict[str, Any]:
+                   remove_receipt: bool = False, category: str | None = None,
+                   spent_on: str | None = None) -> dict[str, Any]:
     """Update expense details and/or receipt. Supply amount and shares together when changing the split."""
     if remove_receipt and receipt_base64 is not None:
         raise ValueError("Use either remove_receipt or receipt_base64, not both")
@@ -264,6 +365,8 @@ def update_expense(trip_id: str, expense_id: str, description: str | None = None
         new_currency = currency if currency is not None else old["currency"]
         new_rate = exchange_rate_to_trip if exchange_rate_to_trip is not None else old["exchange_rate_to_trip"]
         new_payer = paid_by if paid_by is not None else old["paid_by"]
+        new_category = category if category is not None else old.get("category", "other")
+        new_spent_on = spent_on if spent_on is not None else old.get("spent_on")
         changing_amount = amount is not None or currency is not None or exchange_rate_to_trip is not None
         if shares is not None and split_among is not None:
             raise ValueError("Use either shares or split_among, not both")
@@ -284,8 +387,11 @@ def update_expense(trip_id: str, expense_id: str, description: str | None = None
 
         new_expense = _build_expense(trip, new_description, new_amount, new_payer, split_among,
                                      new_shares, new_currency, new_rate,
-                                     None if remove_receipt else (replacement_receipt or old.get("receipt")))
+                                     None if remove_receipt else (replacement_receipt or old.get("receipt")),
+                                     new_category, new_spent_on)
         new_expense["id"] = expense_id
+        new_expense["created_at"] = old.get("created_at", new_expense["created_at"])
+        new_expense["updated_at"] = _now()
         index = trip["expenses"].index(old)
         trip["expenses"][index] = new_expense
         _save(data)
@@ -335,15 +441,118 @@ def list_expenses(trip_id: str) -> list[dict[str, Any]]:
 
 
 @server.tool()
+def get_budget_summary(trip_id: str) -> dict[str, Any]:
+    """Compare trip and category budgets with current spending in the trip's reporting currency."""
+    with _lock:
+        trip = _trip(_load(), trip_id)
+        budget = trip.get("budget", {"total_minor": None, "categories_minor": {}})
+        by_category: dict[str, int] = {}
+        total_spent = 0
+        for expense in trip["expenses"]:
+            amount_minor = expense["trip_amount_minor"]
+            total_spent += amount_minor
+            category = expense.get("category", "other")
+            by_category[category] = by_category.get(category, 0) + amount_minor
+
+    def budget_line(limit: int | None, spent: int) -> dict[str, Any]:
+        return {"budget": None if limit is None else _money(limit, trip["currency"]),
+                "spent": _money(spent, trip["currency"]),
+                "remaining": None if limit is None else _money(limit - spent, trip["currency"]),
+                "over_budget": limit is not None and spent > limit}
+
+    category_names = sorted(set(by_category) | set(budget.get("categories_minor", {})))
+    return {"trip_id": trip_id, "currency": trip["currency"],
+            "total": budget_line(budget.get("total_minor"), total_spent),
+            "categories": {category: budget_line(budget.get("categories_minor", {}).get(category),
+                                                   by_category.get(category, 0))
+                           for category in category_names}}
+
+
+@server.tool()
+def export_trip_csv(trip_id: str) -> dict[str, str | int]:
+    """Export expenses as CSV text with original and converted amounts and split details."""
+    with _lock:
+        trip = _trip(_load(), trip_id)
+        expenses = list(trip["expenses"])
+        trip_name = trip["name"]
+        reporting_currency = trip["currency"]
+    output = io.StringIO(newline="")
+    fields = ["date", "description", "category", "paid_by", "amount", "currency",
+              "amount_in_reporting_currency", "reporting_currency", "exchange_rate_to_trip", "shares"]
+    writer = csv.DictWriter(output, fieldnames=fields)
+    writer.writeheader()
+    for expense in expenses:
+        writer.writerow({"date": expense.get("spent_on", ""), "description": expense["description"],
+                         "category": expense.get("category", "other"), "paid_by": expense["paid_by"],
+                         "amount": f'{Decimal(expense["amount_minor"]) / 100:.2f}',
+                         "currency": expense["currency"],
+                         "amount_in_reporting_currency": f'{Decimal(expense["trip_amount_minor"]) / 100:.2f}',
+                         "reporting_currency": reporting_currency,
+                         "exchange_rate_to_trip": expense["exchange_rate_to_trip"],
+                         "shares": json.dumps({person: f"{Decimal(value) / 100:.2f} {expense['currency']}"
+                                               for person, value in expense["shares_minor"].items()},
+                                              ensure_ascii=False)})
+    safe_name = re.sub(r"[^A-Za-z0-9_-]+", "-", trip_name).strip("-") or "trip"
+    return {"trip_name": trip_name, "filename": f"{safe_name}.csv",
+            "expense_count": len(expenses), "csv": output.getvalue()}
+
+
+def _calculate_balances(trip: dict[str, Any]) -> dict[str, int]:
+    balances = {person: 0 for person in trip["participants"]}
+    for expense in trip["expenses"]:
+        balances[expense["paid_by"]] += expense["trip_amount_minor"]
+        for person, share in expense["trip_shares_minor"].items():
+            balances[person] -= share
+    for payment in trip.get("payments", []):
+        balances[payment["paid_by"]] += payment["amount_minor"]
+        balances[payment["paid_to"]] -= payment["amount_minor"]
+    return balances
+
+
+@server.tool()
+def record_settlement(trip_id: str, paid_by: str, paid_to: str,
+                      amount: str | int | float, note: str = "") -> dict[str, Any]:
+    """Record a repayment in the trip currency between a current debtor and creditor."""
+    amount_minor = _amount_to_minor_units(amount)
+    with _lock:
+        data = _load()
+        trip = _trip(data, trip_id)
+        sender = _participant(trip, paid_by)
+        recipient = _participant(trip, paid_to)
+        if sender == recipient:
+            raise ValueError("A participant cannot settle a balance with themselves")
+        balances = _calculate_balances(trip)
+        if balances[sender] >= 0:
+            raise ValueError(f"{sender} does not currently owe money")
+        if balances[recipient] <= 0:
+            raise ValueError(f"{recipient} is not currently owed money")
+        if amount_minor > min(-balances[sender], balances[recipient]):
+            raise ValueError("Settlement exceeds the amount currently owed between these balances")
+        payment = {"id": str(uuid.uuid4()), "paid_by": sender, "paid_to": recipient,
+                   "amount_minor": amount_minor, "note": note.strip(), "created_at": _now()}
+        trip.setdefault("payments", []).append(payment)
+        _save(data)
+    return {"settlement_id": payment["id"], "paid_by": sender, "paid_to": recipient,
+            "amount": _money(amount_minor, trip["currency"]), "status": "recorded"}
+
+
+@server.tool()
+def list_settlements(trip_id: str) -> list[dict[str, Any]]:
+    """List recorded reimbursements for a trip."""
+    with _lock:
+        trip = _trip(_load(), trip_id)
+        return [{"settlement_id": payment["id"], "paid_by": payment["paid_by"],
+                 "paid_to": payment["paid_to"], "amount": _money(payment["amount_minor"], trip["currency"]),
+                 "note": payment.get("note", ""), "created_at": payment.get("created_at")}
+                for payment in trip.get("payments", [])]
+
+
+@server.tool()
 def get_balances(trip_id: str) -> dict[str, Any]:
     """Calculate net balances in the trip's reporting currency and suggest repayments."""
     with _lock:
         trip = _trip(_load(), trip_id)
-        balances = {person: 0 for person in trip["participants"]}
-        for expense in trip["expenses"]:
-            balances[expense["paid_by"]] += expense["trip_amount_minor"]
-            for person, share in expense["trip_shares_minor"].items():
-                balances[person] -= share
+        balances = _calculate_balances(trip)
 
     debtors = [[person, -value] for person, value in balances.items() if value < 0]
     creditors = [[person, value] for person, value in balances.items() if value > 0]

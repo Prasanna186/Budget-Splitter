@@ -10,6 +10,11 @@ An MCP server for tracking shared trip expenses. It supports local stdio use or 
 - Record an expense in a currency different from the trip currency and save its exchange rate.
 - Attach, replace, retrieve, or remove JPEG, PNG, and WebP receipt images (up to 5 MiB each).
 - Calculate net balances and suggested reimbursements in the trip's reporting currency.
+- Track spending by category and set total or category budgets.
+- Record repayments so outstanding balances update after people settle up.
+- Add or remove trip participants safely; participants with ledger history must first have that history resolved.
+- Export expense history as CSV.
+- Keep expense dates and creation/update timestamps for reporting and audit context.
 - Keep all trip data and receipt images in one JSON data file, so a shared hosted instance gives connected clients the same data.
 
 All amounts are stored as integer minor units. Every foreign-currency expense records a conversion rate to the trip currency, so later exchange-rate changes do not rewrite old balances. Set that rate as `1 <expense currency> = N <trip currency>`.
@@ -63,6 +68,11 @@ Each participant's MCP client connects to the same `https://your-host.example/mc
 | `update_expense` | Change expense fields or replace/remove its receipt. If changing the amount, provide `shares` or `split_among` explicitly. |
 | `delete_expense` | Delete an expense and its receipt. |
 | `get_receipt` | Retrieve the stored base64 image and MIME type. |
+| `add_participant` / `remove_participant` | Manage trip participants while protecting existing ledger history. |
+| `set_trip_budget` | Set or clear the total trip budget or a category budget. |
+| `get_budget_summary` | Compare spending with total and category budgets. |
+| `record_settlement` / `list_settlements` | Record repayments and review the settlement history. |
+| `export_trip_csv` | Export expenses, categories, currencies, conversions, and shares as CSV text. |
 | `list_trips` | List trips and expense counts. |
 | `list_expenses` | List expense amounts, splits, rates, and receipt availability. |
 | `get_balances` | Calculate balances and suggested reimbursements in the trip currency. |
@@ -75,6 +85,10 @@ Each participant's MCP client connects to the same `https://your-host.example/mc
 
 For a trip reporting in USD, a €90 expense converted at `exchange_rate_to_trip="1.08"` is recorded as EUR 90.00 / USD 97.20. Balances and settlement suggestions use USD.
 
-## Scope and limitations
+### Budget and settlement example
 
-The shared HTTP mode uses one shared bearer token, not individual accounts. It requires deployment and HTTPS termination by the operator. Currency conversion is manual: enter the rate that should apply to each expense. No payment transfers are initiated by this server.
+Set a total budget with `set_trip_budget(trip_id, amount="50000", category="total")`, then set a food-only limit with `set_trip_budget(trip_id, amount="12000", category="food")`. `get_budget_summary` reports spent, remaining, and whether a limit was exceeded. Once a friend repays another, record it with `record_settlement`; balances and suggested reimbursements then show the outstanding amount.
+
+## Scale-up roadmap
+
+The current storage and access model is still a small-deployment prototype: one JSON file, one server process, and a shared bearer token. It is suitable for demos and a small trusted group, not a public multi-user service. Before opening it to many groups, the next engineering step is to replace JSON storage with PostgreSQL and add authenticated users, per-trip membership/roles, and tenant-scoped queries. Then move receipt bytes to private object storage, add database migrations/backups, idempotency keys and audit events, and deploy behind HTTPS with monitoring and rate limits. The current manual currency rate is intentional; no payment transfers are initiated.
