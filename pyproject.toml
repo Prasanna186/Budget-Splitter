@@ -1,0 +1,16 @@
+[project]
+name = "trip-expense-splitter-mcp"
+version = "0.1.0"
+description = "A local MCP server for tracking shared trip expenses and settlements."
+requires-python = ">=3.11"
+dependencies = ["mcp>=2.0,<3", "uvicorn>=0.30"]
+
+[project.scripts]
+trip-expense-splitter = "expense_splitter.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/expense_splitter"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
