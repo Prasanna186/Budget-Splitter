@@ -131,6 +131,7 @@
   } };
   function demoApi(path, options) {
     if (options.method && options.method !== "GET") throw new Error("Preview mode is read-only.");
+    if (path === "/api/about") return { app_name: "Budget Splitter", tagline: "Good trips, clear tabs.", description: "A calmer way to plan trips, track shared costs, and settle up together.", founder_name: "", founder_title: "", founder_bio: "", github_url: "", contact_email: "" };
     if (path === "/api/trips") return [{ trip_id: demoTripId, name: "Kyoto with friends", currency: "INR", participants: ["Alice", "Ben", "Cara"], expense_count: demoExpenses.length }];
     if (path.endsWith("/expenses")) return demoExpenses;
     if (path.endsWith("/balances")) return { trip_id: demoTripId, trip_name: "Kyoto with friends", reporting_currency: "INR", balances: { Alice: "INR 5,240.00", Ben: "INR -4,940.00", Cara: "INR -300.00" }, settlements: [{ from: "Ben", to: "Alice", amount: "INR 4,940.00" }, { from: "Cara", to: "Alice", amount: "INR 300.00" }] };
@@ -253,6 +254,38 @@
   function showProfile() {
     updateProfileUI();
     $("#profile-dialog").showModal();
+  }
+  function safeAboutUrl(value) {
+    try {
+      const url = new URL(value);
+      return ["http:", "https:"].includes(url.protocol) ? url.href : "";
+    } catch { return ""; }
+  }
+  async function showAbout() {
+    try {
+      const info = await api("/api/about");
+      $("#about-app-name").textContent = info.app_name || "Budget Splitter";
+      $("#about-tagline").textContent = info.tagline || "Good trips, clear tabs.";
+      $("#about-description").textContent = info.description || "A calmer way to plan trips, track shared costs, and settle up together.";
+      const founderName = String(info.founder_name || "").trim();
+      const founderTitle = String(info.founder_title || "").trim();
+      const founderBio = String(info.founder_bio || "").trim();
+      $("#founder-card").classList.toggle("hidden", !founderName && !founderTitle && !founderBio);
+      $("#founder-name").textContent = founderName;
+      $("#founder-title").textContent = founderTitle;
+      $("#founder-title").classList.toggle("hidden", !founderTitle);
+      $("#founder-avatar").textContent = founderName.slice(0, 1).toUpperCase() || "✦";
+      $("#founder-bio").textContent = founderBio;
+      $("#founder-bio").classList.toggle("hidden", !founderBio);
+      const links = [];
+      const github = safeAboutUrl(info.github_url || "");
+      if (github) links.push(`<a href="${escapeHtml(github)}" target="_blank" rel="noopener noreferrer"><span aria-hidden="true">↗</span> GitHub</a>`);
+      const email = String(info.contact_email || "").trim();
+      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) links.push(`<a href="mailto:${encodeURIComponent(email)}"><span aria-hidden="true">✉</span> Contact</a>`);
+      $("#about-links").innerHTML = links.join("");
+      $("#about-links").classList.toggle("hidden", !links.length);
+      $("#about-dialog").showModal();
+    } catch (error) { showToast(error.message || "Could not load About details.", true); }
   }
   function showThemeDialog() {
     $("#theme-dialog").showModal();
@@ -1053,6 +1086,9 @@
   $("#profile-button").addEventListener("click", showProfile);
   $("#avatar-settings").addEventListener("click", showProfile);
   $("#profile-close").addEventListener("click", () => $("#profile-dialog").close());
+  $("#profile-about-button").addEventListener("click", () => { $("#profile-dialog").close(); showAbout(); });
+  $("#sidebar-about-button").addEventListener("click", showAbout);
+  $("#about-close").addEventListener("click", () => $("#about-dialog").close());
   $("#sign-out-button").addEventListener("click", signOut);
   $("#theme-button").addEventListener("click", showThemeDialog);
   $("#theme-close").addEventListener("click", () => $("#theme-dialog").close());

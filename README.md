@@ -75,6 +75,8 @@ Browser accounts use 30-day bearer sessions and PBKDF2 password hashes. The work
 
 The UI also offers receipt OCR on demand (loads Tesseract.js from jsDelivr; the receipt image is processed in the browser), historical and friend-summary currency lookup through Frankfurter, local offline queuing for new expenses, itinerary/recurring planning, approvals, and per-person budgets. Exchange rates are references and can be edited to match a card or bank statement. Recurring expenses are materialized when a trip is opened while the server is running. Offline data stays in that browser until it syncs.
 
+The signed-in interface includes an **About Budget Splitter** panel from the sidebar and Profile. Founder details are optional public information served by the app; set `EXPENSE_SPLITTER_FOUNDER_NAME`, `EXPENSE_SPLITTER_FOUNDER_TITLE`, `EXPENSE_SPLITTER_FOUNDER_BIO`, `EXPENSE_SPLITTER_FOUNDER_EMAIL`, and `EXPENSE_SPLITTER_FOUNDER_GITHUB` in the server environment. Leave fields blank to hide them. Do not put SMTP passwords, database URLs, or other secrets in these public profile fields.
+
 Use **Print / PDF** to open the browser print dialog and choose Save as PDF. Restore creates a separate trip, leaving the source data in place. Backups may contain receipt images and trip details; store them carefully.
 
 The root page, `/healthz`, and static assets are public. Account registration and sign-in endpoints are public; other `/api/*` routes require a valid account session or the unrestricted workspace token. MCP `/mcp` access requires the workspace token. Keep remote deployments behind HTTPS.

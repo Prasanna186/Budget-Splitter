@@ -132,3 +132,22 @@ body[data-theme] .help-card{background:var(--shell-accent-soft);border-color:var
 body[data-theme] .notification-button span,
 body[data-theme] .avatar{background:var(--shell-accent-soft);color:var(--shell-accent)}
 body[data-theme] .profile-avatar-large{background:linear-gradient(145deg,var(--shell-accent-soft),var(--peach));color:var(--shell-accent)}
+
+.sidebar-about-link{width:100%;display:flex;align-items:center;gap:8px;margin:0 0 9px;padding:8px 11px;border:0;border-radius:8px;background:transparent;color:var(--muted);font-size:10px;font-weight:600;text-align:left}
+.sidebar-about-link:hover{background:var(--green-soft);color:var(--green)}
+.about-link-arrow{margin-left:auto;font-size:12px}
+.profile-about-card{width:100%;display:flex;align-items:center;gap:12px;margin:16px 0;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--green-soft);color:var(--ink);text-align:left}
+.profile-about-card:hover{border-color:var(--green);transform:translateY(-1px)}
+.profile-about-icon{width:34px;height:34px;flex:0 0 34px;display:grid;place-items:center;border-radius:10px;background:var(--white);color:var(--green);font-size:16px}
+.profile-about-card>span:nth-child(2){display:grid;gap:3px}.profile-about-card strong{font:700 11px Manrope,sans-serif}.profile-about-card small{color:var(--muted);font-size:9px}.profile-about-arrow{margin-left:auto;color:var(--green)}
+.about-card{width:min(520px,calc(100vw - 28px));max-height:calc(100vh - 28px);overflow:auto;padding:0 24px 22px}
+.about-cover{position:relative;overflow:hidden;margin:0 -24px 19px;padding:30px 26px 23px;background:linear-gradient(135deg,var(--green-soft),var(--peach));border-bottom:1px solid var(--line)}
+.about-cover .eyebrow{position:relative;z-index:1}.about-cover h2{position:relative;z-index:1;margin:12px 0 5px;font:800 28px Manrope,sans-serif;letter-spacing:-1px;color:var(--ink)}.about-cover>p{position:relative;z-index:1;margin:0;color:var(--muted);font-size:12px}
+.about-cover-orbit{position:absolute;right:54px;top:5px;color:var(--green);font-size:36px;opacity:.45}.about-cover-plane{position:absolute;right:23px;bottom:10px;color:var(--green);font-size:31px;transform:rotate(-12deg);opacity:.48}
+.about-description{color:var(--muted);font-size:12px;line-height:1.7;margin:0 0 16px}
+.founder-card{display:flex;align-items:center;gap:13px;padding:14px;border:1px solid var(--line);border-radius:13px;background:var(--green-soft)}
+.founder-avatar{width:48px;height:48px;flex:0 0 48px;display:grid;place-items:center;border:1px solid var(--line);border-radius:15px;background:var(--white);color:var(--green);font:800 20px Manrope,sans-serif}
+.founder-copy .eyebrow{font-size:8px}.founder-copy h3{margin:3px 0;font:700 15px Manrope,sans-serif;color:var(--ink)}.founder-copy>p{margin:0;color:var(--muted);font-size:10px;line-height:1.55}.founder-copy .founder-bio{margin-top:6px;max-width:360px;font-size:11px}
+.about-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.about-links a{display:inline-flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--white);color:var(--green);font-size:10px;font-weight:700;text-decoration:none}.about-links a:hover{border-color:var(--green)}
+.about-signoff{margin:16px 0 0;color:var(--muted);font-size:9px;line-height:1.6;text-align:center}
+@media(max-width:520px){.about-card{padding:0 18px 19px}.about-cover{margin:0 -18px 16px;padding:27px 20px 20px}.about-cover h2{font-size:24px}.profile-about-card{padding:10px}}

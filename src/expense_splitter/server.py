@@ -1980,6 +1980,19 @@ async def _api_delivery_status(request: Request) -> JSONResponse:
                                 os.environ.get("EXPENSE_SPLITTER_TWILIO_FROM"))})
 
 
+async def _api_about(request: Request) -> JSONResponse:
+    return JSONResponse({
+        "app_name": "Budget Splitter",
+        "tagline": "Good trips, clear tabs.",
+        "description": "A calmer way to plan trips, track shared costs, and settle up together.",
+        "founder_name": os.environ.get("EXPENSE_SPLITTER_FOUNDER_NAME", "").strip(),
+        "founder_title": os.environ.get("EXPENSE_SPLITTER_FOUNDER_TITLE", "").strip(),
+        "founder_bio": os.environ.get("EXPENSE_SPLITTER_FOUNDER_BIO", "").strip(),
+        "github_url": os.environ.get("EXPENSE_SPLITTER_FOUNDER_GITHUB", "").strip(),
+        "contact_email": os.environ.get("EXPENSE_SPLITTER_FOUNDER_EMAIL", "").strip(),
+    })
+
+
 async def _api_export(request: Request) -> JSONResponse:
     try:
         return JSONResponse(export_trip_csv(request.path_params["trip_id"]))
@@ -2026,6 +2039,7 @@ def _web_routes() -> list[Any]:
         Route("/api/trips/{trip_id:str}/contacts", _api_trip_contacts, methods=["GET", "PUT"]),
         Route("/api/trips/{trip_id:str}/final-settlement", _api_final_settlement, methods=["POST"]),
         Route("/api/trips/{trip_id:str}/delivery-status", _api_delivery_status, methods=["GET"]),
+        Route("/api/about", _api_about, methods=["GET"]),
         Route("/api/trips/{trip_id:str}/export.csv", _api_export, methods=["GET"]),
     ]
 
