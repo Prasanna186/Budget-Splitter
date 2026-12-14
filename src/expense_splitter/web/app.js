@@ -2,17 +2,69 @@
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const state = {
-    base: sessionStorage.getItem("budget_splitter_url") || location.origin,
+    base: location.origin,
     token: sessionStorage.getItem("budget_splitter_token") || "",
+    demo: new URLSearchParams(location.search).get("demo") === "1",
     trips: [], trip: null, expenses: [], balances: null, budget: null, settlements: [],
-    tab: "overview", editing: null, toastTimer: null,
+    tab: "overview", editing: null, toastTimer: null, expenseQuery: "", expenseCategory: "all", user: null,
+    comments: [], itinerary: [], personBudgets: {}, activity: [], recurring: [], contacts: [], deliveryStatus: { email_configured: false, sms_configured: false }, tripRole: null, notifications: [], tripSettings: { approval_required: false }, claimableTrips: [],
   };
+  const themeStorageKey = "budget_splitter_theme";
+  const availableThemes = new Set(["postcard", "coastal", "lavender", "midnight"]);
+  let authMode = "login";
   const categories = ["food", "accommodation", "transport", "activities", "groceries", "shopping", "other"];
+  const outboxKey = "budget_splitter_offline_expenses";
   const categoryNames = { food: "Food & dining", accommodation: "Accommodation", transport: "Transport", activities: "Activities", groceries: "Groceries", shopping: "Shopping", other: "Other" };
   const icons = ["✈", "☼", "⌂", "↗", "◒", "♧"];
+  let currencyOptions = [];
+  const fallbackCurrencies = ("AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XOF XPF YER ZAR ZMW ZWL").split(" ");
+  const currencyDisplayNames = new Intl.DisplayNames([navigator.language || "en"], { type: "currency" });
+  async function loadCurrencyOptions() {
+    let codes = [];
+    try {
+      const response = await fetch("https://api.frankfurter.dev/v2/currencies");
+      if (!response.ok) throw new Error("Currency list unavailable");
+      const payload = await response.json();
+      codes = (Array.isArray(payload) ? payload.map(item => typeof item === "string" ? item : item.code || item.currency || item.id) : Object.keys(payload))
+        .filter(code => typeof code === "string" && /^[A-Z]{3}$/i.test(code)).map(code => code.toUpperCase());
+    } catch {
+      codes = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("currency") : fallbackCurrencies;
+    }
+    codes = [...new Set([...codes, ...fallbackCurrencies])].sort();
+    applyCurrencyOptions(codes);
+  }
+  function applyCurrencyOptions(codes) {
+    currencyOptions = [...new Set([...codes, ...fallbackCurrencies])].sort().map(code => {
+      let name;
+      try { name = currencyDisplayNames.of(code); } catch { name = code; }
+      return { code, name: name && name !== code ? name : code };
+    });
+    ["#trip-currency-input", "#expense-currency"].forEach(selector => {
+      const select = $(selector);
+      if (!select) return;
+      const selected = select.value || (selector === "#trip-currency-input" ? "USD" : state.trip?.currency || "USD");
+      select.innerHTML = currencyOptions.map(item => `<option value="${item.code}">${item.code} — ${escapeHtml(item.name)}</option>`).join("");
+      select.value = currencyOptions.some(item => item.code === selected) ? selected : "USD";
+    });
+  }
+  function currencySelectOptions(selected) {
+    return currencyOptions.map(item => `<option value="${item.code}" ${item.code === selected ? "selected" : ""}>${item.code} — ${escapeHtml(item.name)}</option>`).join("");
+  }
+  function currencyPreferenceKey(person) { return `budget_splitter_currency_${state.trip.trip_id}_${person}`; }
 
   function escapeHtml(value) {
     return String(value ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
+  }
+  function applyTheme(theme, persist = true) {
+    const selected = availableThemes.has(theme) ? theme : "postcard";
+    document.body.dataset.theme = selected;
+    if (persist) {
+      try { localStorage.setItem(themeStorageKey, selected); } catch { /* Keep the selection for this page even when storage is unavailable. */ }
+    }
+    $$("[data-theme-choice]").forEach(button => {
+      const active = button.dataset.themeChoice === selected;
+      button.setAttribute("aria-pressed", String(active));
+    });
   }
   function amountValue(money) {
     const match = String(money ?? "").match(/(-?\d[\d,]*(?:\.\d{1,2})?)/);
@@ -30,7 +82,25 @@
     clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(() => toast.classList.remove("show"), 3000);
   }
+  function pendingExpenses() {
+    try { return JSON.parse(localStorage.getItem(outboxKey) || "[]"); } catch { return []; }
+  }
+  async function syncOfflineExpenses() {
+    const queue = pendingExpenses();
+    if (!queue.length || !state.token) return;
+    const remaining = [];
+    for (const item of queue) {
+      try { await api(`/api/trips/${encodeURIComponent(item.trip_id)}/expenses`, { method: "POST", body: JSON.stringify(item.body) }); }
+      catch { remaining.push(item); }
+    }
+    localStorage.setItem(outboxKey, JSON.stringify(remaining));
+    if (remaining.length !== queue.length) {
+      showToast(`${queue.length - remaining.length} offline expense${queue.length - remaining.length === 1 ? "" : "s"} synced.`);
+      if (state.trip && queue.some(item => item.trip_id === state.trip.trip_id)) await loadTripDetails();
+    }
+  }
   async function api(path, options = {}) {
+    if (state.demo) return demoApi(path, options);
     const response = await fetch(`${state.base.replace(/\/$/, "")}${path}`, {
       ...options,
       headers: { ...(options.body ? { "Content-Type": "application/json" } : {}),
@@ -39,22 +109,190 @@
     const type = response.headers.get("content-type") || "";
     const payload = type.includes("application/json") ? await response.json() : await response.text();
     if (!response.ok) {
-      if (response.status === 401) showConnection(true);
+      if (response.status === 401) {
+        state.token = "";
+        sessionStorage.removeItem("budget_splitter_token");
+        showAuthPage("Your session expired. Please sign in again.");
+      }
       throw new Error(payload?.error || payload?.detail || `Request failed (${response.status})`);
     }
     return payload;
   }
-  function showConnection(clearError = false) {
-    if (clearError) $("#connection-error").textContent = "The server rejected that token. Check the URL and token, then reconnect.";
-    $("#server-url").value = state.base === "null" ? "" : state.base;
-    $("#server-token").value = state.token;
-    $("#connection-dialog").showModal();
+  const demoTripId = "demo-kyoto-trip";
+  const demoExpenses = [
+    { expense_id: "demo-hotel", description: "Hotel · 3 nights", amount: "INR 12,000.00", amount_in_trip_currency: "INR 12,000.00", paid_by: "Alice", split: { Alice: "INR 4,000.00", Ben: "INR 4,000.00", Cara: "INR 4,000.00" }, exchange_rate_to_trip: "1", category: "accommodation", spent_on: "2026-12-01", has_receipt: false },
+    { expense_id: "demo-taxi", description: "Airport taxi", amount: "INR 1,800.00", amount_in_trip_currency: "INR 1,800.00", paid_by: "Ben", split: { Ben: "INR 900.00", Cara: "INR 900.00" }, exchange_rate_to_trip: "1", category: "transport", spent_on: "2026-12-02", has_receipt: false },
+    { expense_id: "demo-dinner", description: "Dinner in Gion", amount: "EUR 90.00", amount_in_trip_currency: "INR 8,280.00", paid_by: "Cara", split: { Alice: "EUR 30.00", Ben: "EUR 20.00", Cara: "EUR 40.00" }, exchange_rate_to_trip: "92", category: "food", spent_on: "2026-12-03", has_receipt: false },
+  ];
+  const demoBudget = { trip_id: demoTripId, currency: "INR", total: { budget: "INR 50,000.00", spent: "INR 22,080.00", remaining: "INR 27,920.00", over_budget: false }, categories: {
+    accommodation: { budget: "INR 15,000.00", spent: "INR 12,000.00", remaining: "INR 3,000.00", over_budget: false },
+    food: { budget: "INR 12,000.00", spent: "INR 8,280.00", remaining: "INR 3,720.00", over_budget: false },
+    transport: { budget: "INR 5,000.00", spent: "INR 1,800.00", remaining: "INR 3,200.00", over_budget: false },
+  } };
+  function demoApi(path, options) {
+    if (options.method && options.method !== "GET") throw new Error("Preview mode is read-only.");
+    if (path === "/api/trips") return [{ trip_id: demoTripId, name: "Kyoto with friends", currency: "INR", participants: ["Alice", "Ben", "Cara"], expense_count: demoExpenses.length }];
+    if (path.endsWith("/expenses")) return demoExpenses;
+    if (path.endsWith("/balances")) return { trip_id: demoTripId, trip_name: "Kyoto with friends", reporting_currency: "INR", balances: { Alice: "INR 5,240.00", Ben: "INR -4,940.00", Cara: "INR -300.00" }, settlements: [{ from: "Ben", to: "Alice", amount: "INR 4,940.00" }, { from: "Cara", to: "Alice", amount: "INR 300.00" }] };
+    if (path.endsWith("/budget")) return demoBudget;
+    if (path.endsWith("/settlements")) return [];
+    if (path.endsWith("/itinerary") || path.endsWith("/comments") || path.endsWith("/activity")) return [];
+    if (path.endsWith("/person-budgets")) return {};
+    if (path.endsWith("/recurring")) return [];
+    if (path.endsWith("/membership")) return { role: "workspace_admin" };
+    if (path.endsWith("/settings")) return { approval_required: false };
+    if (path.endsWith("/export.csv")) return { filename: "Kyoto-with-friends.csv", csv: "date,description,category,paid_by,amount,currency\n2026-12-01,Hotel - 3 nights,accommodation,Alice,12000.00,INR\n2026-12-02,Airport taxi,transport,Ben,1800.00,INR\n2026-12-03,Dinner in Gion,food,Cara,90.00,EUR\n" };
+    throw new Error("This action is not available in the read-only preview.");
+  }
+  function showAuthPage(message = "") {
+    $("#auth-page").classList.remove("hidden");
+    $(".app-shell").classList.add("hidden");
+    $("#auth-error").textContent = message;
+  }
+  function setAuthMode(mode) {
+    authMode = mode;
+    const registering = mode === "register";
+    $("#auth-name-wrap").classList.toggle("hidden", !registering);
+    $("#auth-name").required = registering;
+    $("#auth-password").autocomplete = registering ? "new-password" : "current-password";
+    $("#auth-kicker").textContent = registering ? "START YOUR SHARED WORKSPACE" : "WELCOME BACK";
+    $("#auth-title").textContent = registering ? "Create your account" : "Sign in to your trips";
+    $("#auth-subtitle").textContent = registering ? "Bring your group’s plans and expenses together." : "Pick up where your group left off.";
+    $("#auth-submit").innerHTML = registering ? "Create account <span>→</span>" : "Sign in <span>→</span>";
+    $("#auth-switch-copy").innerHTML = registering
+      ? 'Already have an account? <button type="button" id="auth-switch">Sign in</button>'
+      : 'New to Budget Splitter? <button type="button" id="auth-switch">Create an account</button>';
+    bindAuthSwitch();
+    $("#auth-error").textContent = "";
+    $("#auth-form").reset();
+    $("#auth-email").focus({ preventScroll: true });
+  }
+  function bindAuthSwitch() {
+    $("#auth-switch").addEventListener("click", () => setAuthMode(authMode === "login" ? "register" : "login"));
+  }
+  function showClaimTripDialog() {
+    $("#claim-trip-error").textContent = ""; $("#claim-admin-token").value = "";
+    $("#claim-trip-select-wrap").classList.add("hidden"); $("#claim-person-wrap").classList.add("hidden"); $("#claim-trip-submit").classList.add("hidden");
+    $("#claim-trip-dialog").showModal();
+  }
+  async function loadClaimableTrips() {
+    const button = $("#load-claim-trips"); button.disabled = true; $("#claim-trip-error").textContent = "";
+    try {
+      const response = await fetch(`${state.base}/api/claimable-trips`, { headers: { Authorization: `Bearer ${$("#claim-admin-token").value.trim()}` } });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error || "Could not load trips with that workspace token.");
+      state.claimableTrips = payload;
+      if (!payload.length) throw new Error("There are no unclaimed workspace trips to link.");
+      $("#claim-trip-select").innerHTML = payload.map(item => `<option value="${escapeHtml(item.trip_id)}">${escapeHtml(item.name)} · ${escapeHtml(item.currency)}</option>`).join("");
+      $("#claim-trip-select-wrap").classList.remove("hidden");
+      $("#claim-trip-select").onchange = updateClaimPeople;
+      updateClaimPeople();
+    } catch (error) { $("#claim-trip-error").textContent = error.message; }
+    finally { button.disabled = false; }
+  }
+  function updateClaimPeople() {
+    const trip = state.claimableTrips.find(item => item.trip_id === $("#claim-trip-select").value);
+    $("#claim-person-select").innerHTML = (trip?.participants || []).map(name => `<option>${escapeHtml(name)}</option>`).join("");
+    $("#claim-person-wrap").classList.toggle("hidden", !trip?.participants?.length);
+    $("#claim-trip-submit").classList.toggle("hidden", !trip?.participants?.length);
+  }
+  async function claimTrip(event) {
+    if (event.submitter?.value === "cancel") return;
+    event.preventDefault(); const tripId = $("#claim-trip-select").value;
+    try {
+      await api(`/api/trips/${encodeURIComponent(tripId)}/claim`, { method: "POST", headers: { "X-Workspace-Token": $("#claim-admin-token").value.trim() }, body: JSON.stringify({ participant_name: $("#claim-person-select").value }) });
+      $("#claim-trip-dialog").close(); await loadDashboard(); await openTrip(tripId); showToast("Existing trip linked to your account.");
+    } catch (error) { $("#claim-trip-error").textContent = error.message; }
+  }
+  async function authenticateAccount(operation) {
+    const button = $("#auth-submit");
+    const error = $("#auth-error"); error.textContent = "";
+    state.base = location.origin;
+    button.disabled = true;
+    try {
+      const body = { email: $("#auth-email").value.trim(), password: $("#auth-password").value };
+      if (operation === "register") body.display_name = $("#auth-name").value.trim();
+      const response = await fetch(`${state.base}/api/auth/${operation}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Could not sign in.");
+      state.token = result.token; state.user = result.user;
+      sessionStorage.setItem("budget_splitter_token", state.token);
+      await loadDashboard();
+      $("#auth-page").classList.add("hidden");
+      $(".app-shell").classList.remove("hidden");
+      updateProfileUI();
+      const hadInvite = new URLSearchParams(location.search).has("invite");
+      try { await acceptPendingInvite(); }
+      catch (inviteFailure) { showToast(inviteFailure.message || "This invite link could not be accepted.", true); }
+      if (!hadInvite) showToast(`Welcome, ${result.user.display_name}.`);
+    } catch (failure) {
+      state.token = "";
+      sessionStorage.removeItem("budget_splitter_token");
+      error.textContent = failure instanceof TypeError
+        ? "Could not reach that server. Check the address and make sure the server is running."
+        : failure.message;
+    }
+    finally { button.disabled = false; }
   }
   function setConnection(online) {
-    $("#connection-label").textContent = online ? "Connected to your server" : "Not connected";
-    $(".status-dot").classList.toggle("online", online);
+    updateProfileUI();
+  }
+  function updateProfileUI() {
+    const displayName = state.user?.display_name || "Profile";
+    const email = state.user?.email || (state.demo ? "Sample data" : "Account details");
+    const initial = displayName.trim().slice(0, 1).toUpperCase() || "P";
+    $("#sidebar-profile-name").textContent = displayName;
+    $("#sidebar-profile-email").textContent = email;
+    $("#avatar-settings").textContent = initial;
+    $("#profile-avatar-large").textContent = initial;
+    $("#profile-name").textContent = displayName;
+    $("#profile-email").textContent = email;
+    $("#profile-status").textContent = state.demo ? "Preview mode" : state.token ? "Signed in" : "Workspace access";
+    $("#sign-out-button").classList.toggle("hidden", state.demo);
+  }
+  function showProfile() {
+    updateProfileUI();
+    $("#profile-dialog").showModal();
+  }
+  function showThemeDialog() {
+    $("#theme-dialog").showModal();
+  }
+  async function signOut() {
+    try {
+      if (state.token) await fetch(`${state.base}/api/auth/logout`, { method: "POST", headers: { Authorization: `Bearer ${state.token}` } });
+    } catch { /* Clear this device's session even if the server is unavailable. */ }
+    state.token = "";
+    state.user = null;
+    state.trips = [];
+    sessionStorage.removeItem("budget_splitter_token");
+    $("#profile-dialog").close();
+    setAuthMode("login");
+    showAuthPage();
+  }
+  function renderNotificationCount() {
+    $("#notification-count").textContent = state.notifications.filter(item => !item.read_at).length;
+  }
+  async function showNotifications() {
+    try {
+      state.notifications = await api("/api/notifications");
+      $("#notification-list").innerHTML = state.notifications.length ? state.notifications.map(item => `<div class="notification-row ${item.read_at ? "" : "unread"}"><div class="settlement-main"><strong>${escapeHtml(item.message)}</strong><span>${escapeHtml(new Date(item.created_at).toLocaleString())}</span></div>${!item.read_at ? `<button class="text-button" data-read-notification="${escapeHtml(item.id)}">Mark read</button>` : ""}</div>`).join("") : `<div class="empty-inline">You're all caught up.</div>`;
+      $$('[data-read-notification]').forEach(button => button.addEventListener("click", async () => {
+        await api(`/api/notifications/${encodeURIComponent(button.dataset.readNotification)}`, { method: "PATCH", body: "{}" });
+        await showNotifications();
+      }));
+      renderNotificationCount(); $("#notifications-dialog").showModal();
+    } catch (error) { showToast(error.message, true); }
+  }
+  async function acceptPendingInvite() {
+    const token = new URLSearchParams(location.search).get("invite");
+    if (!token || !state.token || state.demo) return;
+    const joined = await api("/api/invites/accept", { method: "POST", body: JSON.stringify({ token }) });
+    history.replaceState({}, "", location.pathname);
+    await loadDashboard(); await openTrip(joined.trip_id);
+    showToast(`Joined ${state.trip?.name || "the trip"}.`);
   }
   function renderDashboard() {
+    $("#claim-trip-button").classList.toggle("hidden", !state.user?.id);
     $("#metric-trips").textContent = state.trips.length;
     const totalExpenses = state.trips.reduce((count, trip) => count + (trip.expense_count || 0), 0);
     $("#metric-spend").textContent = totalExpenses;
@@ -62,7 +300,7 @@
     $("#trip-grid").innerHTML = state.trips.map((trip, index) => {
       const spend = state.tripSummaries?.[trip.trip_id]?.total?.spent || "—";
       const people = trip.participants || [];
-      return `<article class="trip-card" data-trip="${escapeHtml(trip.trip_id)}" tabindex="0" role="button" aria-label="Open ${escapeHtml(trip.name)}">
+      return `<article class="trip-card trip-tone-${index % 6}" data-trip="${escapeHtml(trip.trip_id)}" data-trip-search="${escapeHtml(trip.name.toLowerCase())}" tabindex="0" role="button" aria-label="Open ${escapeHtml(trip.name)}">
         <div class="trip-card-top"><div class="trip-emoji">${icons[index % icons.length]}</div><span class="trip-card-arrow">↗</span></div>
         <h3>${escapeHtml(trip.name)}</h3><div class="trip-card-meta">${people.length} ${people.length === 1 ? "person" : "people"} <span>·</span> ${escapeHtml(trip.currency)}</div>
         <div class="trip-card-bottom"><div><span class="trip-card-spend">${escapeHtml(spend)}</span><span class="trip-card-spend-label">${trip.expense_count} expenses recorded</span></div>
@@ -77,9 +315,22 @@
       card.addEventListener("click", open);
       card.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); } });
     });
+    const tripSearch = $("#trip-search");
+    if (tripSearch) {
+      tripSearch.value = state.tripQuery || "";
+      tripSearch.oninput = () => {
+        state.tripQuery = tripSearch.value.toLowerCase().trim();
+        $$(".trip-card").forEach(card => { card.hidden = !card.dataset.tripSearch.includes(state.tripQuery); });
+      };
+    }
   }
   async function loadDashboard() {
-    const trips = await api("/api/trips");
+    const [trips, user, notifications] = await Promise.all([
+      api("/api/trips"), api("/api/auth/me").catch(() => null), api("/api/notifications").catch(() => []),
+    ]);
+    state.user = user;
+    state.notifications = notifications;
+    renderNotificationCount();
     state.trips = trips;
     state.tripSummaries = {};
     let transferCount = 0;
@@ -106,11 +357,11 @@
   function renderExpenseRows(expenses, table = false) {
     if (!expenses.length) return `<div class="empty-inline">No expenses yet. Add the first one to get started.</div>`;
     return expenses.map(expense => {
-      if (table) return `<div class="expense-row table-row">
-        <div class="expense-main"><strong>${escapeHtml(expense.description)}</strong><span>${escapeHtml(expense.paid_by)} paid · ${escapeHtml(formatDate(expense.spent_on))}</span></div>
+      if (table) return `<div class="expense-row table-row" data-search="${escapeHtml(`${expense.description} ${expense.paid_by} ${categoryNames[expense.category] || expense.category}`.toLowerCase())}" data-category="${escapeHtml(expense.category)}">
+        <div class="expense-main"><strong>${escapeHtml(expense.description)}</strong><span>${escapeHtml(expense.paid_by)} paid · ${escapeHtml(formatDate(expense.spent_on))}${expense.pending_approvals ? ` · ${expense.pending_approvals} approval${expense.pending_approvals === 1 ? "" : "s"} pending` : expense.flagged_approvals ? " · Flagged for review" : ""}</span></div>
         <div class="table-cell"><span class="table-category">${escapeHtml(categoryNames[expense.category] || expense.category)}</span></div>
         <div class="table-cell"><strong>${escapeHtml(expense.amount)}</strong><br><span>${expense.amount !== expense.amount_in_trip_currency ? escapeHtml(expense.amount_in_trip_currency) : ""}</span></div>
-        <div class="row-actions expense-actions-cell">${expense.has_receipt ? `<button class="icon-button" data-action="receipt" data-id="${escapeHtml(expense.expense_id)}" aria-label="View receipt">▧</button>` : ""}<button class="icon-button" data-action="edit" data-id="${escapeHtml(expense.expense_id)}" aria-label="Edit expense">✎</button><button class="icon-button" data-action="delete" data-id="${escapeHtml(expense.expense_id)}" aria-label="Delete expense">×</button></div>
+        <div class="row-actions expense-actions-cell">${expense.approval_required && state.user?.id && !expense.approvals?.some(item => item.author === state.user.display_name && item.status === "approved") ? `<button class="icon-button" data-approval-action="approved" data-id="${escapeHtml(expense.expense_id)}" aria-label="Approve expense">✓</button><button class="icon-button" data-approval-action="flagged" data-id="${escapeHtml(expense.expense_id)}" aria-label="Flag expense">!</button>` : ""}${expense.has_receipt ? `<button class="icon-button" data-action="receipt" data-id="${escapeHtml(expense.expense_id)}" aria-label="View receipt">▧</button>` : ""}<button class="icon-button" data-action="edit" data-id="${escapeHtml(expense.expense_id)}" aria-label="Edit expense">✎</button><button class="icon-button" data-action="delete" data-id="${escapeHtml(expense.expense_id)}" aria-label="Delete expense">×</button></div>
       </div>`;
       return `<div class="expense-row"><div class="expense-symbol">${({ food: "⌁", accommodation: "⌂", transport: "↗", activities: "◒", groceries: "♧", shopping: "◌", other: "·" })[expense.category] || "·"}</div>
         <div class="expense-main"><strong>${escapeHtml(expense.description)}</strong><span>${escapeHtml(expense.paid_by)} paid · ${escapeHtml(categoryNames[expense.category] || expense.category)} · ${escapeHtml(formatDate(expense.spent_on))}</span></div>
@@ -120,12 +371,23 @@
   function renderOverview() {
     const suggested = state.balances?.settlements || [];
     const recent = [...state.expenses].reverse().slice(0, 5);
-    $("#tab-overview").innerHTML = `<div class="overview-grid">
+    $("#tab-overview").innerHTML = `${renderSpendChart()}<div class="overview-grid">
       <article class="panel-card"><div class="panel-title-row"><h3>Where everyone stands</h3><span class="subtle-label">Net balances</span></div><div class="balance-list">${renderBalanceRows(state.balances?.balances)}</div></article>
       <article class="panel-card"><div class="panel-title-row"><h3>Suggested to settle</h3><button class="text-button" data-goto="settlements">View all</button></div><div class="settlement-list">${suggested.length ? suggested.map(item => `<div class="settlement-row"><div class="mini-avatar">${escapeHtml(item.from.slice(0, 1))}</div><div class="settlement-main"><strong>${escapeHtml(item.from)} <span style="color:#9aa39c;font-weight:400">pays</span> ${escapeHtml(item.to)}</strong><span>Suggested repayment</span></div><span class="settlement-chip">${escapeHtml(item.amount)}</span></div>`).join("") : `<div class="empty-inline">Everyone is settled up. Nice.</div>`}</div></article>
       <article class="panel-card"><div class="panel-title-row"><h3>Recent expenses</h3><button class="text-button" data-goto="expenses">View all</button></div><div class="expense-list">${renderExpenseRows(recent)}</div></article>
       <article class="panel-card"><div class="panel-title-row"><h3>Budget check-in</h3><button class="text-button" data-goto="budget">Manage</button></div>${budgetCompact(state.budget)}</article>
     </div>`;
+  }
+  function renderSpendChart() {
+    const byDate = new Map();
+    for (const expense of state.expenses) {
+      const key = expense.spent_on || "Undated";
+      byDate.set(key, (byDate.get(key) || 0) + amountValue(expense.amount_in_trip_currency));
+    }
+    const entries = [...byDate.entries()].sort(([a], [b]) => a.localeCompare(b)).slice(-7);
+    const peak = Math.max(1, ...entries.map(([, value]) => value));
+    return `<article class="panel-card spend-chart-card"><div class="panel-title-row"><div><h3>Spending rhythm</h3><span class="subtle-label">Daily spend · ${escapeHtml(state.trip.currency)}</span></div><span class="chart-total">${state.expenses.length} expense${state.expenses.length === 1 ? "" : "s"}</span></div>
+      ${entries.length ? `<div class="spend-chart" role="img" aria-label="Daily trip spending bar chart">${entries.map(([day, value]) => `<div class="chart-column" title="${escapeHtml(formatDate(day))}: ${escapeHtml(state.trip.currency)} ${value.toLocaleString()}"><div class="chart-bar-wrap"><span class="chart-value">${escapeHtml(state.trip.currency)} ${value.toLocaleString()}</span><span class="chart-bar" style="height:${Math.max(7, value / peak * 100)}%"></span></div><span class="chart-label">${escapeHtml(formatDate(day) || day)}</span></div>`).join("")}</div>` : `<div class="empty-inline">Add expenses to see your spending pattern.</div>`}</article>`;
   }
   function budgetCompact(summary) {
     if (!summary) return `<div class="empty-inline">Budget summary unavailable.</div>`;
@@ -138,8 +400,22 @@
       <div style="margin-top:13px">${Object.entries(summary.categories || {}).slice(0, 4).map(([category, item]) => `<div class="budget-category-row"><div class="budget-category-head"><span>${escapeHtml(categoryNames[category] || category)}</span><span>${escapeHtml(item.spent)}${item.budget ? ` / ${escapeHtml(item.budget)}` : ""}</span></div></div>`).join("")}</div></div>`;
   }
   function renderExpenses() {
+    const queued = pendingExpenses().filter(item => item.trip_id === state.trip.trip_id);
     $("#tab-expenses").innerHTML = `<article class="panel-card"><div class="panel-title-row"><div><h3>Expense ledger</h3><span class="subtle-label">${state.expenses.length} entries · amounts shown in their original currency</span></div><button class="button button-primary" data-add-expense>＋ Add expense</button></div>
-      <div class="expense-table-head"><span>Expense</span><span>Category</span><span>Amount</span><span></span></div><div>${renderExpenseRows(state.expenses, true)}</div></article>`;
+      ${state.tripRole?.role === "owner" ? `<label class="approval-toggle"><input id="approval-required-toggle" type="checkbox" ${state.tripSettings.approval_required ? "checked" : ""}> Require every trip member to approve new expenses</label>` : ""}
+      <div class="ledger-tools"><label class="search-box"><span>⌕</span><input id="expense-search" type="search" placeholder="Search expenses, people, categories" value="${escapeHtml(state.expenseQuery)}"></label><select id="expense-filter" aria-label="Filter by category"><option value="all">All categories</option>${categories.map(category => `<option value="${category}" ${state.expenseCategory === category ? "selected" : ""}>${escapeHtml(categoryNames[category])}</option>`).join("")}</select></div>
+      ${queued.length ? `<div class="pending-sync"><strong>${queued.length} expense${queued.length === 1 ? "" : "s"} waiting to sync</strong><span>Saved on this device · syncs when the connection returns</span>${queued.map(item => `<div>${escapeHtml(item.body.description)} · ${escapeHtml(item.body.currency)} ${escapeHtml(item.body.amount)}</div>`).join("")}</div>` : ""}<div class="expense-table-head"><span>Expense</span><span>Category</span><span>Amount</span><span></span></div><div>${renderExpenseRows(state.expenses, true)}</div></article>`;
+    const search = $("#expense-search");
+    const categoryFilter = $("#expense-filter");
+    const applyFilters = () => {
+      state.expenseQuery = search.value.toLowerCase().trim();
+      state.expenseCategory = categoryFilter.value;
+      $$(".table-row[data-search]", $("#tab-expenses")).forEach(row => {
+        row.hidden = !row.dataset.search.includes(state.expenseQuery) || (state.expenseCategory !== "all" && row.dataset.category !== state.expenseCategory);
+      });
+    };
+    search.addEventListener("input", applyFilters);
+    categoryFilter.addEventListener("change", applyFilters);
     $$("[data-action]", $("#tab-expenses")).forEach(button => button.addEventListener("click", event => {
       event.stopPropagation();
       const expense = state.expenses.find(item => item.expense_id === button.dataset.id);
@@ -147,6 +423,14 @@
       else if (button.dataset.action === "delete") deleteExpense(expense);
       else if (button.dataset.action === "receipt") openReceipt(expense);
     }));
+    $$('[data-approval-action]', $("#tab-expenses")).forEach(button => button.addEventListener("click", async () => {
+      try { await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/expenses/${encodeURIComponent(button.dataset.id)}/approval`, { method: "POST", body: JSON.stringify({ status: button.dataset.approvalAction }) }); await loadTripDetails(); showToast(button.dataset.approvalAction === "approved" ? "Expense approved." : "Expense flagged for review."); }
+      catch (error) { showToast(error.message, true); }
+    }));
+    $("#approval-required-toggle")?.addEventListener("change", async event => {
+      try { await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/settings`, { method: "PUT", body: JSON.stringify({ approval_required: event.target.checked }) }); await loadTripDetails(); showToast("Expense approval setting updated."); }
+      catch (error) { event.target.checked = !event.target.checked; showToast(error.message, true); }
+    });
   }
   function renderBudget() {
     const summary = state.budget || { total: { budget: null, spent: "", remaining: null, over_budget: false }, categories: {} };
@@ -162,6 +446,47 @@
     $$("[data-budget-form]").forEach(form => form.addEventListener("submit", saveBudget));
   }
   function categoriesListFromSummary(summary) { return Object.keys(summary.categories || {}); }
+  function renderPlans() {
+    const itinerary = state.itinerary || [];
+    const budgets = state.personBudgets || {};
+    $("#tab-plans").innerHTML = `<div class="overview-grid"><article class="panel-card"><div class="panel-title-row"><div><h3>Trip itinerary</h3><span class="subtle-label">Keep bookings and plans alongside trip expenses</span></div></div>
+      <form id="itinerary-form" class="plan-form"><label>Plan or reservation<input name="title" required maxlength="120" placeholder="Museum tickets"></label><div class="form-grid"><label>Date and time<input name="starts_at" type="datetime-local"></label><label>Location<input name="location" maxlength="200" placeholder="Address or meeting point"></label><label>Booking reference<input name="booking_reference" maxlength="100"></label><label class="span-two">Notes<input name="notes" maxlength="2000" placeholder="Confirmation details"></label></div><button class="button button-primary">Add to itinerary</button></form>
+      <div class="plan-list">${itinerary.length ? itinerary.map(item => `<div class="plan-row"><div class="mini-avatar">✈</div><div class="settlement-main"><strong>${escapeHtml(item.title)}</strong><span>${escapeHtml(item.starts_at ? new Date(item.starts_at).toLocaleString() : "Date not set")}${item.location ? ` · ${escapeHtml(item.location)}` : ""}</span>${item.booking_reference ? `<span>Booking ref: ${escapeHtml(item.booking_reference)}</span>` : ""}${item.notes ? `<span>${escapeHtml(item.notes)}</span>` : ""}</div><button class="icon-button" data-remove-plan="${escapeHtml(item.item_id)}" aria-label="Remove itinerary item">×</button></div>`).join("") : `<div class="empty-inline">Add your first activity or booking.</div>`}</div></article>
+      <article class="panel-card"><div class="panel-title-row"><div><h3>Per-person budgets</h3><span class="subtle-label">Based on each person's recorded share</span></div></div>${state.trip.participants.map(person => { const item = budgets[person] || {}; return `<form class="person-budget-form" data-person-budget="${escapeHtml(person)}"><div class="settlement-main"><strong>${escapeHtml(person)}</strong><span>${escapeHtml(item.spent || `${state.trip.currency} 0.00`)} spent${item.over_budget ? " · Over budget" : ""}</span></div><input aria-label="${escapeHtml(person)} budget" name="amount" type="number" min="0.01" step="0.01" placeholder="Set budget" value="${item.budget ? amountValue(item.budget) : ""}"><button class="button button-secondary">Save</button></form>`; }).join("")}</article>
+      <article class="panel-card"><div class="panel-title-row"><div><h3>Recurring expenses</h3><span class="subtle-label">Due expenses are added automatically when a trip opens</span></div></div><form id="recurring-form" class="plan-form"><label>Description<input name="description" required placeholder="Weekly accommodation"></label><div class="form-grid"><label>Amount (${escapeHtml(state.trip.currency)})<input name="amount" required type="number" min="0.01" step="0.01"></label><label>Paid by<select name="paid_by">${state.trip.participants.map(person => `<option>${escapeHtml(person)}</option>`).join("")}</select></label><label>Repeat every (days)<input name="interval_days" type="number" min="1" max="365" value="30" required></label><label>First date<input name="next_date" type="date" value="${new Date().toISOString().slice(0, 10)}" required></label><label>Category<select name="category">${categories.map(category => `<option value="${category}">${escapeHtml(categoryNames[category])}</option>`).join("")}</select></label></div><button class="button button-primary">Schedule expense</button></form><div class="plan-list">${state.recurring.length ? state.recurring.map(item => `<div class="plan-row"><div class="mini-avatar">↻</div><div class="settlement-main"><strong>${escapeHtml(item.description)} · ${escapeHtml(item.amount)}</strong><span>Every ${item.interval_days} days · next on ${escapeHtml(item.next_date)}</span></div><button class="icon-button" data-remove-recurring="${escapeHtml(item.recurring_id)}" aria-label="Remove recurring expense">×</button></div>`).join("") : `<div class="empty-inline">No recurring expenses scheduled.</div>`}</div></article></div>`;
+    const form = $("#itinerary-form");
+    form?.addEventListener("submit", async event => {
+      event.preventDefault(); const body = Object.fromEntries(new FormData(form).entries());
+      try { await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/itinerary`, { method: "POST", body: JSON.stringify(body) }); await loadTripDetails(); showToast("Added to the itinerary."); }
+      catch (error) { showToast(error.message, true); }
+    });
+    $$("[data-remove-plan]").forEach(button => button.addEventListener("click", async () => {
+      try { await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/itinerary/${encodeURIComponent(button.dataset.removePlan)}`, { method: "DELETE" }); await loadTripDetails(); }
+      catch (error) { showToast(error.message, true); }
+    }));
+    $$("[data-person-budget]").forEach(form => form.addEventListener("submit", async event => {
+      event.preventDefault();
+      try { await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/person-budgets`, { method: "PUT", body: JSON.stringify({ participant_name: form.dataset.personBudget, amount: form.elements.amount.value }) }); await loadTripDetails(); showToast("Personal budget updated."); }
+      catch (error) { showToast(error.message, true); }
+    }));
+    $("#recurring-form")?.addEventListener("submit", async event => {
+      event.preventDefault(); const body = Object.fromEntries(new FormData(event.currentTarget).entries()); body.split_among = state.trip.participants;
+      try { await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/recurring`, { method: "POST", body: JSON.stringify(body) }); await loadTripDetails(); showToast("Recurring expense scheduled."); }
+      catch (error) { showToast(error.message, true); }
+    });
+    $$("[data-remove-recurring]").forEach(button => button.addEventListener("click", async () => {
+      try { await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/recurring/${encodeURIComponent(button.dataset.removeRecurring)}`, { method: "DELETE" }); await loadTripDetails(); }
+      catch (error) { showToast(error.message, true); }
+    }));
+  }
+  function renderActivity() {
+    $("#tab-activity").innerHTML = `<div class="overview-grid"><article class="panel-card"><div class="panel-title-row"><div><h3>Trip chat</h3><span class="subtle-label">Questions and notes for the group</span></div></div>${state.user?.id ? `<form id="comment-form" class="comment-form"><textarea name="body" required maxlength="2000" placeholder="Ask about an expense or leave a note"></textarea><button class="button button-primary">Post comment</button></form>` : `<div class="empty-inline">Sign in with a trip account to post comments.</div>`}<div class="comment-list">${state.comments.length ? state.comments.map(comment => `<div class="comment-row"><div class="mini-avatar">${escapeHtml(comment.author.slice(0, 1).toUpperCase())}</div><div class="settlement-main"><strong>${escapeHtml(comment.author)}</strong><span>${escapeHtml(new Date(comment.created_at).toLocaleString())}</span><p>${escapeHtml(comment.body)}</p></div></div>`).join("") : `<div class="empty-inline">Start the conversation for this trip.</div>`}</div></article><article class="panel-card"><div class="panel-title-row"><div><h3>Activity history</h3><span class="subtle-label">Recent changes in this trip</span></div></div><div class="plan-list">${state.activity.length ? state.activity.map(item => `<div class="plan-row"><div class="mini-avatar">↻</div><div class="settlement-main"><strong>${escapeHtml(item.actor_name)} · ${escapeHtml(item.action)}</strong><span>${escapeHtml(new Date(item.created_at).toLocaleString())}</span></div></div>`).join("") : `<div class="empty-inline">Trip changes will appear here.</div>`}</div></article></div>`;
+    $("#comment-form")?.addEventListener("submit", async event => {
+      event.preventDefault(); const form = event.currentTarget;
+      try { await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/comments`, { method: "POST", body: JSON.stringify({ body: form.elements.body.value }) }); await loadTripDetails(); showToast("Comment posted."); }
+      catch (error) { showToast(error.message, true); }
+    });
+  }
   function budgetLineHtml(category, label, item) {
     if (!item) return "";
     const limit = amountValue(item.budget);
@@ -174,13 +499,116 @@
     const debtors = Object.entries(balances).filter(([, value]) => amountValue(value) < 0).map(([name]) => name);
     const creditors = Object.entries(balances).filter(([, value]) => amountValue(value) > 0).map(([name]) => name);
     const suggested = state.balances?.settlements || [];
+    const contactsByName = Object.fromEntries(state.contacts.map(contact => [contact.name, contact]));
+    const friendRows = state.trip.participants.map(person => {
+      const currency = localStorage.getItem(currencyPreferenceKey(person)) || state.trip.currency;
+      const contact = contactsByName[person] || {};
+      return `<div class="currency-share-row" data-share-person="${escapeHtml(person)}"><div class="currency-share-person"><span class="mini-avatar">${escapeHtml(person.slice(0, 1).toUpperCase())}</span><strong>${escapeHtml(person)}</strong></div><label>Receives in<select data-share-currency>${currencySelectOptions(currency)}</select></label><label>Rate · 1 ${escapeHtml(state.trip.currency)} =<input data-share-rate type="number" min="0.00000001" step="any" value="1" aria-label="Exchange rate for ${escapeHtml(person)}"></label><span class="currency-share-value" data-share-value>—</span><div class="currency-share-actions"><button class="button button-secondary" data-fetch-rate>Get rate</button><button class="button button-primary" data-copy-share>Copy summary</button></div><small class="currency-share-note" data-share-note>Choose a currency and get a reference rate. You can edit it manually.</small><form class="contact-form" data-contact-person="${escapeHtml(person)}"><label>Email<input type="email" name="email" maxlength="254" value="${escapeHtml(contact.email || "")}" placeholder="friend@example.com"></label><label>Mobile · international format<input type="tel" name="phone" value="${escapeHtml(contact.phone || "")}" placeholder="+<country code><number>" autocomplete="tel"></label><button class="button button-secondary">Save contact</button></form></div>`;
+    }).join("");
     $("#tab-settlements").innerHTML = `<article class="panel-card"><div class="panel-title-row"><div><h3>Record a repayment</h3><span class="subtle-label">Payments are reflected in everyone's updated balance</span></div></div>
       ${debtors.length && creditors.length ? `<form class="settlement-form" id="settlement-form"><label>Paid by<select name="paid_by">${debtors.map(name => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label>Paid to<select name="paid_to">${creditors.map(name => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label>Amount (${escapeHtml(state.trip.currency)})<input name="amount" required type="number" min="0.01" step="0.01" placeholder="0.00"></label><button class="button button-primary">Record payment</button></form>` : `<div class="empty-inline">No payments are due right now.</div>`}
       <div class="panel-title-row" style="margin-top:14px"><h3>Suggested transfers</h3><span class="subtle-label">${suggested.length} remaining</span></div>
       <div class="settlement-list">${suggested.length ? suggested.map(item => `<div class="settlement-row"><div class="mini-avatar">${escapeHtml(item.from.slice(0, 1))}</div><div class="settlement-main"><strong>${escapeHtml(item.from)} pays ${escapeHtml(item.to)}</strong><span>Based on current shared expenses</span></div><span class="settlement-chip">${escapeHtml(item.amount)}</span></div>`).join("") : `<div class="empty-inline">All settled up.</div>`}</div>
+      <div class="currency-share-panel"><div class="panel-title-row"><div><h3>Send each friend their total</h3><span class="subtle-label">Convert the trip summary into each person's currency</span></div></div><p class="currency-share-intro">Pick a currency for every friend, fetch an indicative exchange rate, then copy their personal summary. Rates can be adjusted to match the amount charged by your bank.</p><div class="currency-share-list">${friendRows}</div><small class="fx-disclaimer">Reference rates only. Confirm the final amount with your payment provider.</small></div>
+      <div class="currency-share-panel"><div class="panel-title-row"><div><h3>Final trip settlement</h3><span class="subtle-label">Add an email or mobile number for every member, then notify the whole group</span></div>${state.tripRole?.role === "owner" ? `<button class="button button-primary" id="send-final-settlement">Send final summary to all</button>` : ""}</div><p class="currency-share-intro">Each member receives their personal amount to pay or receive plus the full suggested transfer list.</p><div class="delivery-readiness"><span>Email: <strong>${state.deliveryStatus.email_configured ? "Configured" : "Needs SMTP setup"}</strong></span><span>SMS: <strong>${state.deliveryStatus.sms_configured ? "Configured" : "Needs Twilio setup"}</strong></span></div></div>
       <div class="panel-title-row" style="margin-top:24px"><h3>Payment history</h3></div><div class="settlement-list">${state.settlements.length ? state.settlements.map(payment => `<div class="settlement-row"><div class="mini-avatar">✓</div><div class="settlement-main"><strong>${escapeHtml(payment.paid_by)} paid ${escapeHtml(payment.paid_to)}</strong><span>${escapeHtml(payment.note || "Repayment")} · ${escapeHtml(formatDate(payment.created_at?.slice(0, 10)))}</span></div><span class="settlement-chip">${escapeHtml(payment.amount)}</span></div>`).join("") : `<div class="empty-inline">Recorded repayments will appear here.</div>`}</div></article>`;
     const form = $("#settlement-form");
     if (form) form.addEventListener("submit", submitSettlement);
+    $$('[data-contact-person]', $("#tab-settlements")).forEach(contactForm => contactForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      try {
+        const values = Object.fromEntries(new FormData(contactForm));
+        await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/contacts`, { method: "PUT", body: JSON.stringify({ participant_name: contactForm.dataset.contactPerson, ...values }) });
+        state.contacts = await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/contacts`);
+        renderSettlements(); showToast("Settlement contact saved.");
+      } catch (error) { showToast(error.message); }
+    }));
+    const sendFinal = $("#send-final-settlement");
+    if (sendFinal) sendFinal.addEventListener("click", async () => {
+      if (!confirm("Send the final settlement summary to all trip members now?")) return;
+      sendFinal.disabled = true;
+      try {
+        const result = await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/final-settlement`, { method: "POST", body: "{}" });
+        const failed = result.members.filter(member => !member.sent_via.length);
+        showToast(failed.length ? `Delivered to ${result.delivered} of ${result.total}; check provider setup or contact details.` : `Final settlement sent to all ${result.total} members.`);
+        if (failed.length) alert(failed.map(member => `${member.participant}: ${member.errors.join("; ")}`).join("\n"));
+      } catch (error) { showToast(error.message); }
+      finally { sendFinal.disabled = false; }
+    });
+    $$('[data-share-person]', $("#tab-settlements")).forEach(row => {
+      const person = row.dataset.sharePerson;
+      const select = $("[data-share-currency]", row);
+      const rateInput = $("[data-share-rate]", row);
+      select.addEventListener("change", () => {
+        localStorage.setItem(currencyPreferenceKey(person), select.value);
+        rateInput.value = select.value === state.trip.currency ? "1" : "";
+        $("[data-share-note]", row).textContent = select.value === state.trip.currency ? "Same as trip currency." : "Get a reference rate or enter one manually.";
+        updateFriendShare(row);
+      });
+      rateInput.addEventListener("input", () => updateFriendShare(row));
+      $("[data-fetch-rate]", row).addEventListener("click", () => fetchFriendRate(row));
+      $("[data-copy-share]", row).addEventListener("click", () => copyFriendShare(row));
+      if (select.value === state.trip.currency) rateInput.value = "1";
+      updateFriendShare(row);
+    });
+  }
+  function friendShareMessage(row) {
+    const person = row.dataset.sharePerson;
+    const quote = $("[data-share-currency]", row).value;
+    const rate = Number($("[data-share-rate]", row).value);
+    if (!Number.isFinite(rate) || rate <= 0) return null;
+    const total = amountValue(state.budget?.total?.spent || "");
+    const balance = amountValue(state.balances?.balances?.[person] || "");
+    const transfers = (state.balances?.settlements || []).filter(item => item.from === person || item.to === person);
+    const fmt = value => `${quote} ${(value * rate).toFixed(2)}`;
+    const balanceText = balance > 0.005 ? `You are owed ${fmt(balance)}.` : balance < -0.005 ? `Your share to pay is ${fmt(Math.abs(balance))}.` : "Your balance is settled.";
+    const transferText = transfers.length ? transfers.map(item => `${item.from} pays ${item.to}: ${fmt(amountValue(item.amount))}`).join("\n") : "No payment is due right now.";
+    return `Trip summary · ${state.trip.name}\nTotal group spend: ${fmt(total)} (converted from ${state.trip.currency} ${total.toFixed(2)})\n${person}: ${balanceText}\nSuggested transfers:\n${transferText}\nRate used: 1 ${state.trip.currency} = ${rate} ${quote}`;
+  }
+  function updateFriendShare(row) {
+    const message = friendShareMessage(row);
+    const rate = Number($("[data-share-rate]", row).value);
+    const quote = $("[data-share-currency]", row).value;
+    const person = row.dataset.sharePerson;
+    const balance = amountValue(state.balances?.balances?.[person] || "");
+    const amount = Number.isFinite(rate) && rate > 0 ? `${quote} ${(Math.abs(balance) * rate).toFixed(2)} ${balance > 0 ? "owed to them" : balance < 0 ? "to pay" : "settled"}` : "Add a valid rate";
+    $("[data-share-value]", row).textContent = amount;
+    $("[data-copy-share]", row).disabled = !message;
+  }
+  async function fetchFriendRate(row) {
+    const base = state.trip.currency.toLowerCase();
+    const quote = $("[data-share-currency]", row).value.toLowerCase();
+    const note = $("[data-share-note]", row);
+    if (base === quote) {
+      $("[data-share-rate]", row).value = "1";
+      note.textContent = "Same as trip currency. Rate: 1.";
+      updateFriendShare(row); return;
+    }
+    const button = $("[data-fetch-rate]", row);
+    button.disabled = true; note.textContent = "Fetching the latest reference rate…";
+    try {
+      const response = await fetch(`https://api.frankfurter.dev/v2/rate/${encodeURIComponent(base)}/${encodeURIComponent(quote)}`);
+      const data = await response.json();
+      if (!response.ok || !Number.isFinite(Number(data.rate))) throw new Error(data.message || "Rate unavailable for this currency pair.");
+      $("[data-share-rate]", row).value = String(data.rate);
+      note.textContent = `Reference rate dated ${data.date}: 1 ${base.toUpperCase()} = ${data.rate} ${quote.toUpperCase()}.`;
+      updateFriendShare(row);
+    } catch (error) {
+      note.textContent = `${error.message} Enter the rate manually to continue.`;
+    } finally { button.disabled = false; }
+  }
+  async function copyFriendShare(row) {
+    const message = friendShareMessage(row);
+    if (!message) return;
+    try {
+      await navigator.clipboard.writeText(message);
+      showToast(`Summary copied for ${row.dataset.sharePerson}.`);
+    } catch {
+      const helper = document.createElement("textarea"); helper.value = message; helper.style.position = "fixed"; helper.style.opacity = "0";
+      document.body.append(helper); helper.select();
+      const copied = document.execCommand("copy"); helper.remove();
+      showToast(copied ? `Summary copied for ${row.dataset.sharePerson}.` : "Could not copy summary. Select and copy manually.", !copied);
+    }
   }
   function renderTab() {
     $$(".tab").forEach(tab => tab.classList.toggle("active", tab.dataset.tab === state.tab));
@@ -189,16 +617,30 @@
     if (state.tab === "expenses") renderExpenses();
     if (state.tab === "budget") renderBudget();
     if (state.tab === "settlements") renderSettlements();
+    if (state.tab === "plans") renderPlans();
+    if (state.tab === "activity") renderActivity();
+    if (state.demo) {
+      const panel = $(`#tab-${state.tab}`);
+      if (panel) $$(`form button, form input, form select, [data-add-expense]`, panel).forEach(control => { control.disabled = true; });
+    }
   }
   async function loadTripDetails() {
     const id = encodeURIComponent(state.trip.trip_id);
-    [state.expenses, state.balances, state.budget, state.settlements] = await Promise.all([
+    [state.expenses, state.balances, state.budget, state.settlements, state.itinerary, state.comments, state.personBudgets, state.activity, state.recurring, state.tripRole, state.tripSettings, state.contacts, state.deliveryStatus] = await Promise.all([
       api(`/api/trips/${id}/expenses`), api(`/api/trips/${id}/balances`),
       api(`/api/trips/${id}/budget`), api(`/api/trips/${id}/settlements`),
+      api(`/api/trips/${id}/itinerary`), api(`/api/trips/${id}/comments`),
+      api(`/api/trips/${id}/person-budgets`), api(`/api/trips/${id}/activity`),
+      api(`/api/trips/${id}/recurring`),
+      api(`/api/trips/${id}/membership`),
+      api(`/api/trips/${id}/settings`),
+      api(`/api/trips/${id}/contacts`),
+      api(`/api/trips/${id}/delivery-status`),
     ]);
     $("#expense-count").textContent = state.expenses.length;
     $("#trip-name-heading").textContent = state.trip.name;
     $("#trip-meta").textContent = `${state.trip.participants.join(" · ")}  ·  ${state.trip.currency} reporting currency`;
+    ["#invite-friend-button", "#backup-button", "#restore-button"].forEach(selector => $(selector).classList.toggle("hidden", state.tripRole?.role !== "owner"));
     $("#trip-emoji").textContent = icons[(state.trips.findIndex(item => item.trip_id === state.trip.trip_id) + icons.length) % icons.length];
     renderTab();
   }
@@ -228,7 +670,78 @@
       try { await loadDashboard(); } catch (error) { showToast(error.message, true); }
     }
   }
-  function showTripDialog() { $("#trip-error").textContent = ""; $("#trip-dialog").showModal(); }
+  function showTripDialog() {
+    $("#trip-error").textContent = "";
+    $("#trip-form").reset();
+    $("#trip-currency-input").value = "USD";
+    $("#trip-member-count").value = "2";
+    $("#trip-step-details").classList.remove("hidden");
+    $("#trip-step-members").classList.add("hidden");
+    $("#trip-step-kicker").textContent = "TRIP DETAILS · STEP 1 OF 2";
+    $("#trip-step-title").textContent = "Plan your trip";
+    $("#trip-step-copy").textContent = "Start with the basics. You can add more people later.";
+    $("#trip-people-count-hint").textContent = state.user?.display_name ? "including you" : "total group size";
+    $("#trip-member-count").value = state.user?.display_name ? "2" : "2";
+    $("#trip-dialog").showModal();
+  }
+  function renderTripMemberContacts() {
+    const host = $("#trip-member-contacts");
+    const prior = $$("[data-trip-member-index]", host).map(row => ({
+      name: $("[name=participant_name]", row).value,
+      email: $("[name=email]", row).value,
+      phone: $("[name=phone]", row).value,
+    }));
+    const count = Number.parseInt($("#trip-member-count").value, 10);
+    if (!Number.isInteger(count) || count < 1 || count > 50) { host.innerHTML = ""; return; }
+    $("#trip-members-heading").textContent = `${count} ${count === 1 ? "person" : "people"} in this trip`;
+    host.innerHTML = Array.from({ length: count }, (_, index) => {
+      const isOwner = Boolean(state.user?.display_name) && index === 0;
+      const name = isOwner ? state.user.display_name : (prior[index]?.name || "");
+      const email = isOwner ? state.user.email || prior[index]?.email || "" : prior[index]?.email || "";
+      const phone = prior[index]?.phone || "";
+      return `<div class="trip-member-contact" data-trip-member-index="${index}"><div class="trip-member-card-title"><span class="trip-member-number">${index + 1}</span><strong>${isOwner ? "You · trip organizer" : `Person ${index + 1}`}</strong></div><label>Name<input name="participant_name" type="text" required maxlength="80" value="${escapeHtml(name)}" placeholder="Full name" ${isOwner ? "readonly" : ""}></label><label>Email<input name="email" type="email" maxlength="254" value="${escapeHtml(email)}" placeholder="friend@example.com"></label><label>Phone<input name="phone" type="tel" value="${escapeHtml(phone)}" placeholder="+<country code><number>" autocomplete="tel"></label><small>Enter an email or a phone number in international format, with + or 00 followed by its country calling code. Spaces and common punctuation are accepted.</small></div>`;
+    }).join("");
+  }
+  function showTripMembersStep() {
+    const count = Number.parseInt($("#trip-member-count").value, 10);
+    if (!$("#trip-name-input").reportValidity()) return;
+    if (!Number.isInteger(count) || count < 1 || count > 50) {
+      $("#trip-error").textContent = "Choose between 1 and 50 people.";
+      return;
+    }
+    $("#trip-error").textContent = "";
+    renderTripMemberContacts();
+    $("#trip-step-details").classList.add("hidden");
+    $("#trip-step-members").classList.remove("hidden");
+    $("#trip-step-kicker").textContent = "MEMBER DETAILS · STEP 2 OF 2";
+    $("#trip-step-title").textContent = "Who's coming along?";
+    $("#trip-step-copy").textContent = "Add a name and at least one way to reach each person.";
+  }
+  function showTripDetailsStep() {
+    $("#trip-error").textContent = "";
+    $("#trip-step-members").classList.add("hidden");
+    $("#trip-step-details").classList.remove("hidden");
+    $("#trip-step-kicker").textContent = "TRIP DETAILS · STEP 1 OF 2";
+    $("#trip-step-title").textContent = "Plan your trip";
+    $("#trip-step-copy").textContent = "Start with the basics. You can add more people later.";
+  }
+  function showInviteDialog() {
+    $("#invite-error").textContent = ""; $("#invite-url-wrap").classList.add("hidden"); $("#copy-invite-button").classList.add("hidden");
+    $("#invite-participant").innerHTML = state.trip.participants.filter(person => person !== state.user?.display_name).map(person => `<option>${escapeHtml(person)}</option>`).join("");
+    $("#invite-dialog").showModal();
+  }
+  async function createInvite(event) {
+    if (event.submitter?.value === "cancel") return;
+    event.preventDefault();
+    const button = $("#create-invite-button"); button.disabled = true;
+    try {
+      const result = await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/invites`, { method: "POST", body: JSON.stringify({ participant_name: $("#invite-participant").value, role: $("#invite-role").value, email: $("#invite-email").value.trim() }) });
+      $("#invite-url").value = result.invite_url; $("#invite-url-wrap").classList.remove("hidden"); $("#copy-invite-button").classList.remove("hidden");
+      $("#copy-invite-button").onclick = async () => { await navigator.clipboard.writeText(result.invite_url); showToast("Invite link copied."); };
+      showToast("Invite link created. It expires in seven days.");
+    } catch (error) { $("#invite-error").textContent = error.message; }
+    finally { button.disabled = false; }
+  }
   function showExpenseDialog() {
     state.editing = null;
     openExpenseDialog(null);
@@ -258,12 +771,14 @@
     $("#expense-dialog").showModal();
   }
   function renderSplitPeople(existingShares = null) {
-    const custom = $("#split-mode").value === "custom";
+    const splitMode = $("#split-mode").value;
+    const custom = splitMode !== "equal";
+    const unit = splitMode === "percent" ? "%" : splitMode === "weights" ? "weight" : "amount";
     const existingNames = existingShares ? Object.keys(existingShares) : state.trip.participants;
     $("#split-people").innerHTML = state.trip.participants.map(person => {
       const selected = existingNames.some(name => name.toLowerCase() === person.toLowerCase());
       const shareValue = existingShares?.[person] ? amountValue(existingShares[person]).toFixed(2) : "";
-      return `<label class="split-person"><input type="checkbox" data-person="${escapeHtml(person)}" ${selected ? "checked" : ""}><span>${escapeHtml(person)}</span>${custom ? `<input type="number" data-share="${escapeHtml(person)}" min="0" step="0.01" placeholder="0.00" value="${shareValue}" aria-label="${escapeHtml(person)} share">` : ""}</label>`;
+      return `<label class="split-person"><input type="checkbox" data-person="${escapeHtml(person)}" ${selected ? "checked" : ""}><span>${escapeHtml(person)}</span>${custom ? `<input type="number" data-share="${escapeHtml(person)}" min="0" step="any" placeholder="${unit}" value="${splitMode === "custom" ? shareValue : ""}" aria-label="${escapeHtml(person)} ${unit}">` : ""}</label>`;
     }).join("");
   }
   function updateExchangeRate(existingRate) {
@@ -271,6 +786,22 @@
     $("#exchange-rate-wrap").classList.toggle("hidden", !foreign);
     $("#expense-rate").required = foreign;
     $("#expense-rate").value = foreign ? (existingRate || "") : "1";
+  }
+  async function lookupHistoricalExpenseRate() {
+    const source = $("#expense-currency").value.toLowerCase();
+    const target = state.trip.currency.toLowerCase();
+    const spentOn = $("#expense-date").value;
+    if (source === target) { $("#expense-rate").value = "1"; return; }
+    if (!spentOn) { $("#expense-error").textContent = "Choose the expense date first."; return; }
+    const button = $("#lookup-expense-rate"); button.disabled = true;
+    try {
+      const response = await fetch(`https://api.frankfurter.dev/v2/rate/${encodeURIComponent(source)}/${encodeURIComponent(target)}?date=${encodeURIComponent(spentOn)}`);
+      const data = await response.json();
+      if (!response.ok || !Number.isFinite(Number(data.rate))) throw new Error(data.message || "Historical rate is unavailable. Enter a rate manually.");
+      $("#expense-rate").value = String(data.rate);
+      $("#expense-error").textContent = `Reference rate for ${data.date}: 1 ${source.toUpperCase()} = ${data.rate} ${target.toUpperCase()}.`;
+    } catch (error) { $("#expense-error").textContent = error.message; }
+    finally { button.disabled = false; }
   }
   function readFileAsBase64(file) {
     return new Promise((resolve, reject) => {
@@ -280,11 +811,42 @@
       reader.readAsDataURL(file);
     });
   }
+  async function scanReceiptText() {
+    const file = $("#expense-receipt").files[0];
+    if (!file) { $("#expense-error").textContent = "Choose a receipt image first."; return; }
+    const button = $("#scan-receipt"); button.disabled = true; button.textContent = "Reading receipt…";
+    try {
+      if (!window.Tesseract) {
+        await new Promise((resolve, reject) => {
+          const script = document.createElement("script"); script.src = "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";
+          script.onload = resolve; script.onerror = () => reject(new Error("Receipt scanner could not load. Check your internet connection.")); document.head.append(script);
+        });
+      }
+      const worker = await window.Tesseract.createWorker("eng");
+      try {
+        const result = await worker.recognize(file);
+        const text = result.data.text || "";
+        const total = text.match(/(?:grand\s+total|amount\s+due|balance\s+due|total)[^\d]{0,20}(\d{1,3}(?:,\d{3})*(?:\.\d{2})|\d+\.\d{2})/i);
+        if (total) $("#expense-amount").value = total[1].replaceAll(",", "");
+        const firstLine = text.split(/\r?\n/).map(line => line.trim()).find(line => line.length >= 3 && line.length <= 80 && !/^(tax invoice|receipt|invoice|date|total)/i.test(line));
+        if (firstLine && !$("#expense-description").value.trim()) $("#expense-description").value = firstLine;
+        const dateMatch = text.match(/\b(20\d{2})[./-](\d{1,2})[./-](\d{1,2})\b/) || text.match(/\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b/);
+        if (dateMatch) {
+          const iso = dateMatch[1].length === 4 ? `${dateMatch[1]}-${dateMatch[2].padStart(2, "0")}-${dateMatch[3].padStart(2, "0")}` : `${dateMatch[3]}-${dateMatch[2].padStart(2, "0")}-${dateMatch[1].padStart(2, "0")}`;
+          if (!Number.isNaN(Date.parse(iso))) $("#expense-date").value = iso;
+        }
+        showToast(total ? "Receipt scanned. Check the amount and details before saving." : "Receipt text scanned. Please check and enter the total.");
+      } finally { await worker.terminate(); }
+    } catch (error) { $("#expense-error").textContent = error.message || "Could not read the receipt. Enter details manually."; }
+    finally { button.disabled = false; button.textContent = "Scan receipt to fill details"; }
+  }
   async function saveExpense(event) {
+    if (event.submitter?.value === "cancel") return;
     event.preventDefault();
     const submit = $("#save-expense-submit");
     submit.disabled = true;
     $("#expense-error").textContent = "";
+    let queuedBody = null;
     try {
       const selected = $$("#split-people [data-person]").filter(input => input.checked).map(input => input.dataset.person);
       if (!selected.length) throw new Error("Choose at least one person to split this expense.");
@@ -294,11 +856,35 @@
         category: $("#expense-category").value, spent_on: $("#expense-date").value,
         exchange_rate_to_trip: $("#expense-currency").value.trim().toUpperCase() === state.trip.currency ? "1" : $("#expense-rate").value,
       };
-      if ($("#split-mode").value === "custom") {
+      if (!state.editing) body.client_request_id = crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+      if (!state.editing) {
+        const duplicate = state.expenses.find(item => item.description.trim().toLowerCase() === body.description.toLowerCase()
+          && amountValue(item.amount) === Number(body.amount) && item.amount.slice(0, 3) === body.currency
+          && item.paid_by === body.paid_by && item.spent_on === body.spent_on);
+        if (duplicate && !confirm("A similar expense already exists for this person and date. Add this one anyway?")) return;
+      }
+      const splitMode = $("#split-mode").value;
+      if (splitMode === "custom") {
         const shares = {};
-        $$("#split-people [data-share]").forEach(input => { if (selected.includes(input.dataset.share) && input.value) shares[input.dataset.share] = input.value; });
+        $$("#split-people [data-share]").forEach(input => { if (selected.includes(input.dataset.share) && input.value && Number(input.value) > 0) shares[input.dataset.share] = input.value; });
+        body.shares = shares;
+      } else if (splitMode === "percent" || splitMode === "weights") {
+        const inputValues = $$("#split-people [data-share]").filter(input => selected.includes(input.dataset.share)).map(input => [input.dataset.share, Number(input.value)]);
+        if (inputValues.some(([, value]) => !Number.isFinite(value) || value < 0)) throw new Error("Enter a valid non-negative share for each selected person.");
+        const sum = inputValues.reduce((total, [, value]) => total + value, 0);
+        if (sum <= 0 || (splitMode === "percent" && Math.abs(sum - 100) > 0.001)) throw new Error(splitMode === "percent" ? "Selected percentages must add up to 100%." : "Enter a positive weight for at least one person.");
+        const totalMinor = Math.round(Number(body.amount) * 100);
+        const shares = {};
+        const portions = inputValues.map(([person, value]) => {
+          const exact = totalMinor * value / sum;
+          return { person, minor: Math.floor(exact), remainder: exact - Math.floor(exact) };
+        });
+        let centsLeft = totalMinor - portions.reduce((assigned, item) => assigned + item.minor, 0);
+        [...portions].sort((a, b) => b.remainder - a.remainder).forEach(item => { if (centsLeft-- > 0) item.minor += 1; });
+        portions.forEach(({ person, minor }) => { if (minor > 0) shares[person] = (minor / 100).toFixed(2); });
         body.shares = shares;
       } else body.split_among = selected;
+      queuedBody = body;
       const file = $("#expense-receipt").files[0];
       if (file) {
         if (file.size > 5 * 1024 * 1024) throw new Error("Receipt images must be 5 MB or smaller.");
@@ -314,7 +900,15 @@
       $("#expense-dialog").close();
       showToast(state.editing ? "Expense updated." : "Expense added.");
       await loadTripDetails();
-    } catch (error) { $("#expense-error").textContent = error.message; }
+    } catch (error) {
+      if (!state.editing && queuedBody && (error instanceof TypeError || !navigator.onLine)) {
+        try {
+          if (queuedBody.receipt_base64?.length > 3_500_000) throw new Error("This receipt is too large to keep in the offline queue. Try again when connected.");
+          const queue = pendingExpenses(); queue.push({ queue_id: crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`, trip_id: state.trip.trip_id, body: queuedBody, queued_at: new Date().toISOString() });
+          localStorage.setItem(outboxKey, JSON.stringify(queue)); $("#expense-dialog").close(); showToast("Saved on this device. It will sync when you're online."); renderTab();
+        } catch (storageError) { $("#expense-error").textContent = storageError.message || "This device is out of storage space. Stay connected and try again."; }
+      } else $("#expense-error").textContent = error.message;
+    }
     finally { submit.disabled = false; }
   }
   async function deleteExpense(expense) {
@@ -352,12 +946,19 @@
     } catch (error) { showToast(error.message, true); }
   }
   async function createTrip(event) {
+    if (event.submitter?.value === "cancel") return;
     event.preventDefault();
     const button = $("#create-trip-submit");
     button.disabled = true; $("#trip-error").textContent = "";
     try {
-      const participants = $("#trip-people-input").value.split(",").map(name => name.trim()).filter(Boolean);
-      const trip = await api("/api/trips", { method: "POST", body: JSON.stringify({ name: $("#trip-name-input").value.trim(), participants, currency: $("#trip-currency-input").value.trim().toUpperCase() }) });
+      const rows = $$("[data-trip-member-index]", $("#trip-member-contacts"));
+      const participants = rows.map(row => $("[name=participant_name]", row).value.trim());
+      const contacts = rows.map(row => ({ participant_name: $("[name=participant_name]", row).value.trim(), email: $("[name=email]", row).value.trim(), phone: $("[name=phone]", row).value.trim() }));
+      if (participants.some(name => !name)) throw new Error("Enter a name for every person in the trip.");
+      if (new Set(participants.map(name => name.toLowerCase())).size !== participants.length) throw new Error("Each person needs a unique name.");
+      const missing = contacts.find(contact => !contact.email && !contact.phone);
+      if (missing) throw new Error(`Add an email or phone number for ${missing.participant_name}.`);
+      const trip = await api("/api/trips", { method: "POST", body: JSON.stringify({ name: $("#trip-name-input").value.trim(), participants, contacts, currency: $("#trip-currency-input").value.trim().toUpperCase() }) });
       $("#trip-dialog").close(); $("#trip-form").reset(); $("#trip-currency-input").value = "USD";
       showToast("Trip created."); await loadDashboard(); await openTrip(trip.trip_id);
     } catch (error) { $("#trip-error").textContent = error.message; }
@@ -380,43 +981,114 @@
       showToast("CSV export downloaded.");
     } catch (error) { showToast(error.message, true); }
   }
+  async function exportBackup() {
+    try {
+      const data = await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/backup`);
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+      const anchor = document.createElement("a"); anchor.href = url; anchor.download = `${state.trip.name.replace(/[^\p{L}\p{N}-]+/gu, "-")}-backup.json`; anchor.click(); URL.revokeObjectURL(url);
+      showToast("Trip backup downloaded. Keep the file somewhere safe.");
+    } catch (error) { showToast(error.message, true); }
+  }
+  async function restoreBackupFile(file) {
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      if (!confirm("Restore this backup as a new trip? Your existing trips will stay unchanged.")) return;
+      const restored = await api("/api/trips/restore", { method: "POST", body: JSON.stringify(data) });
+      await loadDashboard(); await openTrip(restored.trip_id); showToast("Backup restored as a new trip.");
+    } catch (error) { showToast(error.message || "That backup file could not be restored.", true); }
+    finally { $("#restore-file").value = ""; }
+  }
+  function printTripReport() {
+    const balances = state.balances?.balances || {};
+    $("#print-report").innerHTML = `<h1>${escapeHtml(state.trip.name)} · Trip report</h1><p>${escapeHtml(state.trip.participants.join(" · "))} · Reporting in ${escapeHtml(state.trip.currency)} · Generated ${escapeHtml(new Date().toLocaleString())}</p><h2>Group spend</h2><strong>${escapeHtml(state.budget?.total?.spent || `${state.trip.currency} 0.00`)}</strong><h2>Balances</h2><ul>${Object.entries(balances).map(([person, value]) => `<li><strong>${escapeHtml(person)}</strong>: ${escapeHtml(value)}</li>`).join("")}</ul><h2>Suggested transfers</h2><ul>${(state.balances?.settlements || []).map(item => `<li>${escapeHtml(item.from)} pays ${escapeHtml(item.to)} · ${escapeHtml(item.amount)}</li>`).join("") || "<li>All settled up</li>"}</ul><h2>Expense ledger</h2><table><thead><tr><th>Date</th><th>Expense</th><th>Paid by</th><th>Category</th><th>Amount</th></tr></thead><tbody>${state.expenses.map(item => `<tr><td>${escapeHtml(item.spent_on)}</td><td>${escapeHtml(item.description)}</td><td>${escapeHtml(item.paid_by)}</td><td>${escapeHtml(categoryNames[item.category] || item.category)}</td><td>${escapeHtml(item.amount_in_trip_currency)}</td></tr>`).join("")}</tbody></table>`;
+    document.body.classList.add("printing-report");
+    window.addEventListener("afterprint", () => { document.body.classList.remove("printing-report"); $("#print-report").classList.add("hidden"); }, { once: true });
+    $("#print-report").classList.remove("hidden"); window.print();
+  }
 
   $("#today-label").textContent = new Date().toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  let savedTheme = "postcard";
+  try { savedTheme = localStorage.getItem(themeStorageKey) || "postcard"; } catch { /* Use the default theme for this page. */ }
+  applyTheme(savedTheme, false);
+  window.addEventListener("online", syncOfflineExpenses);
+  if ("serviceWorker" in navigator && !state.demo) navigator.serviceWorker.register("/sw.js").catch(() => {});
+  applyCurrencyOptions(fallbackCurrencies);
+  loadCurrencyOptions().catch(() => {});
   $("#new-trip-button").addEventListener("click", showTripDialog);
   $("#empty-create-button").addEventListener("click", showTripDialog);
   $("#trip-form").addEventListener("submit", createTrip);
+  $("#trip-continue").addEventListener("click", showTripMembersStep);
+  $("#trip-back").addEventListener("click", showTripDetailsStep);
+  $("#trip-dialog-close").addEventListener("click", () => $("#trip-dialog").close());
+  $("#trip-member-count").addEventListener("input", renderTripMemberContacts);
+  $("#trip-dialog").addEventListener("close", () => { $("#trip-form").reset(); $("#trip-currency-input").value = "USD"; showTripDetailsStep(); });
+  $("#invite-friend-button").addEventListener("click", showInviteDialog);
+  $("#invite-form").addEventListener("submit", createInvite);
+  $("#auth-form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!event.currentTarget.reportValidity()) return;
+    authenticateAccount(authMode);
+  });
+  bindAuthSwitch();
+  $("#password-toggle").addEventListener("click", event => {
+    const password = $("#auth-password");
+    const reveal = password.type === "password";
+    password.type = reveal ? "text" : "password";
+    event.currentTarget.setAttribute("aria-label", reveal ? "Hide password" : "Show password");
+  });
+  $("#profile-button").addEventListener("click", showProfile);
+  $("#avatar-settings").addEventListener("click", showProfile);
+  $("#profile-close").addEventListener("click", () => $("#profile-dialog").close());
+  $("#sign-out-button").addEventListener("click", signOut);
+  $("#theme-button").addEventListener("click", showThemeDialog);
+  $("#theme-close").addEventListener("click", () => $("#theme-dialog").close());
+  $$("[data-theme-choice]").forEach(button => button.addEventListener("click", () => applyTheme(button.dataset.themeChoice)));
+  $("#notifications-button").addEventListener("click", showNotifications);
+  $("#notifications-close").addEventListener("click", () => $("#notifications-dialog").close());
+  $("#claim-trip-button").addEventListener("click", showClaimTripDialog);
+  $("#load-claim-trips").addEventListener("click", loadClaimableTrips);
+  $("#claim-trip-form").addEventListener("submit", claimTrip);
   $("#expense-form").addEventListener("submit", saveExpense);
   $("#expense-currency").addEventListener("input", () => updateExchangeRate());
   $("#expense-receipt").addEventListener("change", () => { if ($("#expense-receipt").files[0]) $("#remove-receipt").checked = false; });
+  $("#scan-receipt").addEventListener("click", scanReceiptText);
   $("#receipt-close").addEventListener("click", () => $("#receipt-dialog").close());
   $("#split-mode").addEventListener("change", () => renderSplitPeople(state.editing?.split || null));
+  $("#lookup-expense-rate").addEventListener("click", lookupHistoricalExpenseRate);
   $("#add-expense-button").addEventListener("click", showExpenseDialog);
   $("#add-person-button").addEventListener("click", addParticipant);
   $("#export-button").addEventListener("click", exportCsv);
+  $("#backup-button").addEventListener("click", exportBackup);
+  $("#restore-button").addEventListener("click", () => $("#restore-file").click());
+  $("#restore-file").addEventListener("change", event => restoreBackupFile(event.target.files[0]));
+  $("#print-button").addEventListener("click", printTripReport);
   $("#back-to-trips").addEventListener("click", returnDashboard);
   $("#refresh-button").addEventListener("click", refreshCurrent);
   $("#nav-trips").addEventListener("click", returnDashboard);
-  $("#settings-button").addEventListener("click", () => showConnection());
-  $("#avatar-settings").addEventListener("click", () => showConnection());
   $$(".tab").forEach(tab => tab.addEventListener("click", () => { state.tab = tab.dataset.tab; renderTab(); }));
   $("#trip-view").addEventListener("click", event => {
     const target = event.target.closest("[data-goto]");
     if (target) { state.tab = target.dataset.goto; renderTab(); }
     if (event.target.closest("[data-add-expense]")) showExpenseDialog();
   });
-  $("#connection-form").addEventListener("submit", async event => {
-    event.preventDefault();
-    const button = $("#connect-button"); button.disabled = true; $("#connection-error").textContent = "";
-    state.base = $("#server-url").value.trim().replace(/\/$/, "");
-    state.token = $("#server-token").value.trim();
-    try {
-      await loadDashboard();
-      sessionStorage.setItem("budget_splitter_url", state.base);
-      sessionStorage.setItem("budget_splitter_token", state.token);
-      $("#connection-dialog").close(); showToast("Connected to your trip workspace.");
-    } catch (error) { $("#connection-error").textContent = error.message; setConnection(false); }
-    finally { button.disabled = false; }
-  });
-  if (!state.token) showConnection();
-  else loadDashboard().catch(() => showConnection(true));
+  if (state.demo) {
+    document.body.classList.add("demo-mode");
+    $("#demo-banner").classList.remove("hidden");
+    $("#new-trip-button").disabled = true;
+    $("#empty-create-button").disabled = true;
+    $("#add-expense-button").disabled = true;
+    $("#add-person-button").disabled = true;
+    loadDashboard().catch(error => showToast(error.message, true));
+  } else if (!state.token) { showAuthPage(); setAuthMode("login"); }
+  else loadDashboard().then(acceptPendingInvite).catch(() => { state.token = ""; sessionStorage.removeItem("budget_splitter_token"); showAuthPage("Your session could not be restored. Please sign in again."); });
+  if (navigator.onLine) setTimeout(syncOfflineExpenses, 1500);
+  setInterval(() => {
+    if (state.trip && document.visibilityState === "visible" && !$("dialog[open]")) {
+      loadTripDetails().then(async () => {
+        state.notifications = await api("/api/notifications").catch(() => state.notifications);
+        renderNotificationCount();
+      }).catch(() => {});
+    }
+  }, 20_000);
 })();

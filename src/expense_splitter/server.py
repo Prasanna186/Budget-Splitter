@@ -1,20 +1,35 @@
 from __future__ import annotations
 
 import base64
+import copy
 import csv
 import io
 import hmac
+import hashlib
 import json
 import os
 import re
+import secrets
+import sqlite3
 import threading
 import uuid
-from datetime import date, datetime, timezone
+import smtplib
+import tempfile
+import time
+import subprocess
+import shutil
+from urllib.parse import parse_qsl, unquote, urlsplit
+import urllib.parse
+import urllib.request
+from contextlib import asynccontextmanager, contextmanager
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
 from mcp.server import MCPServer
+from starlette.applications import Starlette
+from starlette.background import BackgroundTask
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Mount, Route
@@ -22,12 +37,36 @@ from starlette.staticfiles import StaticFiles
 
 
 server = MCPServer("Trip Expense Splitter")
-DATA_FILE = Path(os.environ.get("EXPENSE_SPLITTER_DATA", Path.home() / ".trip-expense-splitter" / "data.json"))
+_legacy_env = os.environ.get("EXPENSE_SPLITTER_DATA")
+LEGACY_DATA_FILE = Path(_legacy_env) if _legacy_env else Path.home() / ".trip-expense-splitter" / "data.json"
+DATABASE_FILE = Path(os.environ.get("EXPENSE_SPLITTER_DB", str(LEGACY_DATA_FILE.with_suffix(".sqlite3"))))
+DATABASE_URL = os.environ.get("EXPENSE_SPLITTER_DATABASE_URL", "").strip()
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+    dict_row = None
+DatabaseIntegrityErrors = (sqlite3.IntegrityError,) + ((psycopg.IntegrityError,) if psycopg else ())
+try:
+    import redis.asyncio as redis_async
+except ImportError:
+    redis_async = None
 _lock = threading.RLock()
+_db_initialized = False
+_auth_attempts: dict[str, list[float]] = {}
+_auth_attempts_lock = threading.Lock()
 _IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 _MAX_RECEIPT_BYTES = 5 * 1024 * 1024
 _WEB_DIR = Path(__file__).resolve().parent / "web"
 _CATEGORIES = {"accommodation", "food", "transport", "activities", "shopping", "groceries", "other"}
+
+_MIGRATION_TABLES = (
+    "trips", "participants", "category_budgets", "users", "expenses", "expense_shares",
+    "settlements", "auth_sessions", "trip_members", "trip_invites", "trip_comments",
+    "notifications", "audit_log", "itinerary_items", "person_budgets", "recurring_expenses",
+    "expense_approvals", "trip_settings", "expense_request_keys", "participant_contacts",
+)
 
 
 def _now() -> str:
@@ -50,20 +89,103 @@ def _category(value: str) -> str:
     return category
 
 
-def _load() -> dict[str, Any]:
-    if not DATA_FILE.exists():
-        return {"trips": {}}
+@contextmanager
+def _database_connection():
+    if DATABASE_URL:
+        if psycopg is None:
+            raise RuntimeError("PostgreSQL support requires the psycopg package; install the project dependencies.")
+        raw = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=20)
+        connection = _PostgresConnection(raw)
+        try:
+            yield connection
+            raw.commit()
+        except Exception:
+            raw.rollback()
+            raise
+        finally:
+            raw.close()
+        return
+    DATABASE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(DATABASE_FILE, timeout=20)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 20000")
     try:
-        data = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Could not read expense data: {exc}") from exc
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+class _HybridRow(dict):
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+
+class _PostgresCursor:
+    def __init__(self, cursor: Any) -> None:
+        self.cursor = cursor
+
+    def fetchone(self) -> Any:
+        row = self.cursor.fetchone()
+        return _HybridRow(row) if row is not None else None
+
+    def fetchall(self) -> list[Any]:
+        return [_HybridRow(row) for row in self.cursor.fetchall()]
+
+    def __iter__(self):
+        for row in self.cursor:
+            yield _HybridRow(row)
+
+
+class _PostgresConnection:
+    def __init__(self, connection: Any) -> None:
+        self.connection = connection
+
+    @staticmethod
+    def _sql(sql: str) -> str:
+        statement = sql.replace("INSERT OR IGNORE INTO", "INSERT INTO")
+        if statement != sql:
+            statement = statement.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        statement = re.sub(r"\bemail\s*=\s*\?\s+COLLATE\s+NOCASE", "LOWER(email)=LOWER(?)", statement, flags=re.I)
+        statement = statement.replace("BEGIN IMMEDIATE", "BEGIN")
+        statement = re.sub(r"\b(?:t\.)?rowid\b", "created_at", statement, flags=re.I)
+        return statement.replace("?", "%s")
+
+    def execute(self, sql: str, params: Any = ()) -> _PostgresCursor:
+        if sql.lstrip().upper().startswith("PRAGMA"):
+            return _PostgresCursor(self.connection.execute("SELECT 1"))
+        return _PostgresCursor(self.connection.execute(self._sql(sql), params))
+
+    def executemany(self, sql: str, params: Any) -> _PostgresCursor:
+        return _PostgresCursor(self.connection.executemany(self._sql(sql), params))
+
+    def executescript(self, script: str) -> None:
+        script = script.replace("COLLATE NOCASE", "")
+        script = script.replace("budget_total_minor INTEGER", "budget_total_minor BIGINT")
+        script = script.replace("amount_minor INTEGER", "amount_minor BIGINT")
+        script = script.replace("trip_amount_minor INTEGER", "trip_amount_minor BIGINT")
+        for statement in script.split(";"):
+            if statement.strip():
+                self.connection.execute(statement)
+
+    def close(self) -> None:
+        self.connection.close()
+
+
+def _upgrade_trip_data(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(data, dict) or not isinstance(data.get("trips"), dict):
-        raise ValueError("Expense data file has an invalid format")
-    # Upgrade files written by the first local-only starter version in memory.
+        raise ValueError("Legacy expense data file has an invalid format")
     for trip in data["trips"].values():
         trip.setdefault("currency", "USD")
         trip.setdefault("budget", {"total_minor": None, "categories_minor": {}})
         trip.setdefault("payments", [])
+        trip.setdefault("created_at", _now())
         for expense in trip.get("expenses", []):
             expense.setdefault("currency", trip["currency"])
             expense.setdefault("trip_amount_minor", expense["amount_minor"])
@@ -79,11 +201,281 @@ def _load() -> dict[str, Any]:
     return data
 
 
+def _write_trip(connection: sqlite3.Connection, trip: dict[str, Any]) -> None:
+    budget = trip.get("budget", {"total_minor": None, "categories_minor": {}})
+    connection.execute(
+        """INSERT INTO trips(id,name,currency,budget_total_minor,created_at) VALUES(?,?,?,?,?)
+           ON CONFLICT(id) DO UPDATE SET name=excluded.name,currency=excluded.currency,
+           budget_total_minor=excluded.budget_total_minor,created_at=excluded.created_at""",
+        (trip["id"], trip["name"], trip["currency"], budget.get("total_minor"), trip.get("created_at", _now())),
+    )
+    for table in ("participants", "expenses", "settlements", "category_budgets"):
+        connection.execute(f"DELETE FROM {table} WHERE trip_id = ?", (trip["id"],))
+    connection.executemany(
+        "INSERT INTO participants(trip_id,name,position) VALUES(?,?,?)",
+        [(trip["id"], name, index) for index, name in enumerate(trip["participants"])],
+    )
+    connection.executemany(
+        "INSERT INTO category_budgets(trip_id,category,amount_minor) VALUES(?,?,?)",
+        [(trip["id"], category, value) for category, value in budget.get("categories_minor", {}).items()],
+    )
+    for index, expense in enumerate(trip["expenses"]):
+        receipt = expense.get("receipt")
+        connection.execute(
+            """INSERT INTO expenses(id,trip_id,position,description,amount_minor,currency,
+               trip_amount_minor,exchange_rate_to_trip,paid_by,category,spent_on,receipt_mime_type,
+               receipt_data_base64,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (expense["id"], trip["id"], index, expense["description"], expense["amount_minor"],
+             expense["currency"], expense["trip_amount_minor"], expense["exchange_rate_to_trip"],
+             expense["paid_by"], expense.get("category", "other"), expense.get("spent_on"),
+             receipt.get("mime_type") if receipt else None, receipt.get("data_base64") if receipt else None,
+             expense.get("created_at", _now()), expense.get("updated_at", _now())),
+        )
+        connection.executemany(
+            "INSERT INTO expense_shares(expense_id,participant_name,amount_minor,trip_amount_minor) VALUES(?,?,?,?)",
+            [(expense["id"], person, value, expense.get("trip_shares_minor", {}).get(person, value))
+             for person, value in expense["shares_minor"].items()],
+        )
+    connection.executemany(
+        """INSERT INTO settlements(id,trip_id,position,paid_by,paid_to,amount_minor,note,created_at)
+           VALUES(?,?,?,?,?,?,?,?)""",
+        [(payment["id"], trip["id"], index, payment["paid_by"], payment["paid_to"],
+          payment["amount_minor"], payment.get("note", ""), payment.get("created_at", _now()))
+         for index, payment in enumerate(trip.get("payments", []))],
+    )
+
+
+def _initialize_database() -> None:
+    global _db_initialized
+    if _db_initialized:
+        return
+    with _database_connection() as connection:
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.executescript("""
+            CREATE TABLE IF NOT EXISTS trips (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, currency TEXT NOT NULL,
+                budget_total_minor INTEGER, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS participants (
+                trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                name TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(trip_id,name)
+            );
+            CREATE TABLE IF NOT EXISTS category_budgets (
+                trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                category TEXT NOT NULL, amount_minor INTEGER NOT NULL, PRIMARY KEY(trip_id,category)
+            );
+            CREATE TABLE IF NOT EXISTS expenses (
+                id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL, description TEXT NOT NULL, amount_minor INTEGER NOT NULL,
+                currency TEXT NOT NULL, trip_amount_minor INTEGER NOT NULL, exchange_rate_to_trip TEXT NOT NULL,
+                paid_by TEXT NOT NULL, category TEXT NOT NULL, spent_on TEXT NOT NULL,
+                receipt_mime_type TEXT, receipt_data_base64 TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS expenses_trip_date ON expenses(trip_id,spent_on);
+            CREATE TABLE IF NOT EXISTS expense_shares (
+                expense_id TEXT NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
+                participant_name TEXT NOT NULL, amount_minor INTEGER NOT NULL,
+                trip_amount_minor INTEGER NOT NULL, PRIMARY KEY(expense_id,participant_name)
+            );
+            CREATE TABLE IF NOT EXISTS settlements (
+                id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL, paid_by TEXT NOT NULL, paid_to TEXT NOT NULL,
+                amount_minor INTEGER NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                display_name TEXT NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS users_email_casefold_unique ON users(lower(email));
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                expires_at TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS trip_members (
+                trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                participant_name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','editor','viewer')),
+                joined_at TEXT NOT NULL, PRIMARY KEY(trip_id,user_id),
+                UNIQUE(trip_id,participant_name)
+            );
+            CREATE TABLE IF NOT EXISTS trip_invites (
+                token_hash TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                participant_name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('editor','viewer')),
+                invited_email TEXT, invited_by TEXT NOT NULL, expires_at TEXT NOT NULL,
+                accepted_at TEXT, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS trip_comments (
+                id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, author_name TEXT NOT NULL,
+                expense_id TEXT, body TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS trip_comments_order ON trip_comments(trip_id,created_at);
+            CREATE TABLE IF NOT EXISTS notifications (
+                id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                message TEXT NOT NULL, read_at TEXT, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                user_id TEXT, actor_name TEXT NOT NULL, action TEXT NOT NULL,
+                target_id TEXT, details_json TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS itinerary_items (
+                id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                title TEXT NOT NULL, starts_at TEXT, location TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '', booking_reference TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS person_budgets (
+                trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                participant_name TEXT NOT NULL, amount_minor INTEGER NOT NULL,
+                PRIMARY KEY(trip_id,participant_name)
+            );
+            CREATE TABLE IF NOT EXISTS recurring_expenses (
+                id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                description TEXT NOT NULL, amount_minor INTEGER NOT NULL, currency TEXT NOT NULL,
+                exchange_rate_to_trip TEXT NOT NULL DEFAULT '1', paid_by TEXT NOT NULL,
+                category TEXT NOT NULL, interval_days INTEGER NOT NULL,
+                next_date TEXT NOT NULL, split_json TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS expense_approvals (
+                expense_id TEXT NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                status TEXT NOT NULL CHECK(status IN ('pending','approved','flagged')),
+                note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL,
+                PRIMARY KEY(expense_id,user_id)
+            );
+            CREATE TABLE IF NOT EXISTS trip_settings (
+                trip_id TEXT PRIMARY KEY REFERENCES trips(id) ON DELETE CASCADE,
+                approval_required INTEGER NOT NULL DEFAULT 0, approval_since TEXT
+            );
+            CREATE TABLE IF NOT EXISTS participant_contacts (
+                trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                participant_name TEXT NOT NULL, email TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL, PRIMARY KEY(trip_id,participant_name)
+            );
+            CREATE TABLE IF NOT EXISTS expense_request_keys (
+                request_id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+                expense_id TEXT NOT NULL REFERENCES expenses(id) ON DELETE CASCADE, created_at TEXT NOT NULL
+            );
+        """)
+        trip_count = connection.execute("SELECT COUNT(*) FROM trips").fetchone()[0]
+        if not DATABASE_URL and trip_count == 0 and LEGACY_DATA_FILE.exists():
+            try:
+                legacy = _upgrade_trip_data(json.loads(LEGACY_DATA_FILE.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Could not import legacy expense data: {exc}") from exc
+            for trip in legacy["trips"].values():
+                _write_trip(connection, trip)
+    _db_initialized = True
+
+
+def migrate_sqlite_to_postgres(source_path: str) -> dict[str, int]:
+    """Import an existing SQLite database into an initialized, empty PostgreSQL database."""
+    if not DATABASE_URL or psycopg is None:
+        raise RuntimeError("Set EXPENSE_SPLITTER_DATABASE_URL and install the PostgreSQL dependencies first.")
+    source_file = Path(source_path)
+    if not source_file.is_file():
+        raise FileNotFoundError(f"SQLite database not found: {source_file}")
+    _initialize_database()
+    source = sqlite3.connect(f"file:{source_file.resolve().as_posix()}?mode=ro", uri=True, timeout=30)
+    source.row_factory = sqlite3.Row
+    counts: dict[str, int] = {}
+    try:
+        with _database_connection() as target:
+            occupied = [table for table in _MIGRATION_TABLES
+                        if target.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0]]
+            if occupied:
+                raise ValueError("The PostgreSQL database must be empty before importing. Non-empty tables: " + ", ".join(occupied))
+            existing = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in _MIGRATION_TABLES:
+                if table not in existing:
+                    continue
+                cursor = source.execute(f'SELECT * FROM "{table}"')
+                columns = [item[0] for item in cursor.description]
+                rows = cursor.fetchall()
+                if rows:
+                    names = ",".join(f'"{name}"' for name in columns)
+                    placeholders = ",".join("?" for _ in columns)
+                    target.executemany(f'INSERT INTO "{table}" ({names}) VALUES ({placeholders})',
+                                       [tuple(row[name] for name in columns) for row in rows])
+                counts[table] = len(rows)
+    finally:
+        source.close()
+    return counts
+
+
+def _load(trip_id: str | None = None) -> dict[str, Any]:
+    _initialize_database()
+    trip_filter = " WHERE id = ?" if trip_id is not None else ""
+    child_filter = " WHERE trip_id = ?" if trip_id is not None else ""
+    params = (trip_id,) if trip_id is not None else ()
+    with _database_connection() as connection:
+        trips: dict[str, Any] = {}
+        rows = connection.execute(f"SELECT * FROM trips{trip_filter} ORDER BY rowid", params).fetchall()
+        for row in rows:
+            trips[row["id"]] = {
+                "id": row["id"], "name": row["name"], "currency": row["currency"],
+                "participants": [], "expenses": [], "payments": [],
+                "budget": {"total_minor": row["budget_total_minor"], "categories_minor": {}},
+                "created_at": row["created_at"], "_approval_required": False, "_approval_since": None, "_expense_approvals": {},
+            }
+        if trips:
+            settings_rows = connection.execute("SELECT trip_id,approval_required,approval_since FROM trip_settings" + (" WHERE trip_id=?" if trip_id is not None else ""), params).fetchall()
+            for row in settings_rows:
+                if row["trip_id"] in trips:
+                    trips[row["trip_id"]]["_approval_required"] = bool(row["approval_required"])
+                    trips[row["trip_id"]]["_approval_since"] = row["approval_since"]
+            approvals_query = "SELECT e.trip_id,a.expense_id,a.user_id,a.status,a.note FROM expense_approvals a JOIN expenses e ON e.id=a.expense_id" + (" WHERE e.trip_id=?" if trip_id is not None else "")
+            for row in connection.execute(approvals_query, params):
+                trips[row["trip_id"]]["_expense_approvals"].setdefault(row["expense_id"], {})[row["user_id"]] = {"status": row["status"], "note": row["note"]}
+        for row in connection.execute(f"SELECT trip_id,name FROM participants{child_filter} ORDER BY trip_id,position", params):
+            trips[row["trip_id"]]["participants"].append(row["name"])
+        for row in connection.execute(f"SELECT trip_id,category,amount_minor FROM category_budgets{child_filter}", params):
+            trips[row["trip_id"]]["budget"]["categories_minor"][row["category"]] = row["amount_minor"]
+        shares_by_expense: dict[str, dict[str, int]] = {}
+        trip_shares_by_expense: dict[str, dict[str, int]] = {}
+        if trip_id is not None:
+            share_query = "SELECT s.* FROM expense_shares s JOIN expenses e ON e.id=s.expense_id WHERE e.trip_id=?"
+        else:
+            share_query = "SELECT * FROM expense_shares"
+        for row in connection.execute(share_query, params):
+            shares_by_expense.setdefault(row["expense_id"], {})[row["participant_name"]] = row["amount_minor"]
+            trip_shares_by_expense.setdefault(row["expense_id"], {})[row["participant_name"]] = row["trip_amount_minor"]
+        for row in connection.execute(f"SELECT * FROM expenses{child_filter} ORDER BY trip_id,position", params):
+            receipt = None
+            if row["receipt_mime_type"] and row["receipt_data_base64"]:
+                receipt = {"mime_type": row["receipt_mime_type"], "data_base64": row["receipt_data_base64"]}
+            trips[row["trip_id"]]["expenses"].append({
+                "id": row["id"], "description": row["description"], "amount_minor": row["amount_minor"],
+                "currency": row["currency"], "trip_amount_minor": row["trip_amount_minor"],
+                "exchange_rate_to_trip": row["exchange_rate_to_trip"], "paid_by": row["paid_by"],
+                "shares_minor": shares_by_expense.get(row["id"], {}),
+                "trip_shares_minor": trip_shares_by_expense.get(row["id"], {}),
+                "receipt": receipt, "category": row["category"], "spent_on": row["spent_on"],
+                "created_at": row["created_at"], "updated_at": row["updated_at"],
+            })
+        for row in connection.execute(f"SELECT * FROM settlements{child_filter} ORDER BY trip_id,position", params):
+            trips[row["trip_id"]]["payments"].append({
+                "id": row["id"], "paid_by": row["paid_by"], "paid_to": row["paid_to"],
+                "amount_minor": row["amount_minor"], "note": row["note"], "created_at": row["created_at"],
+            })
+    return {"trips": trips, "_baseline_trips": copy.deepcopy(trips)}
+
+
 def _save(data: dict[str, Any]) -> None:
-    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temp_file = DATA_FILE.with_suffix(DATA_FILE.suffix + ".tmp")
-    temp_file.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    temp_file.replace(DATA_FILE)
+    _initialize_database()
+    baseline = data.pop("_baseline_trips", {})
+    current = data["trips"]
+    changed = [trip for trip_id, trip in current.items() if baseline.get(trip_id) != trip]
+    removed = set(baseline) - set(current)
+    if not changed and not removed:
+        return
+    with _database_connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for trip_id in removed:
+            connection.execute("DELETE FROM trips WHERE id = ?", (trip_id,))
+        for trip in changed:
+            _write_trip(connection, trip)
 
 
 def _trip(data: dict[str, Any], trip_id: str) -> dict[str, Any]:
@@ -244,7 +636,8 @@ def _expense_view(expense: dict[str, Any], trip: dict[str, Any]) -> dict[str, An
 
 
 @server.tool()
-def create_trip(name: str, participants: list[str], currency: str = "USD") -> dict[str, Any]:
+def create_trip(name: str, participants: list[str], currency: str = "USD",
+                owner_user_id: str | None = None) -> dict[str, Any]:
     """Create a trip with participants and a reporting currency (three-letter code)."""
     trip_name = name.strip()
     people = [person.strip() for person in participants]
@@ -256,14 +649,19 @@ def create_trip(name: str, participants: list[str], currency: str = "USD") -> di
     if len({person.casefold() for person in people}) != len(people):
         raise ValueError("Participant names must be unique")
     with _lock:
-        data = _load()
         trip_id = str(uuid.uuid4())
         trip = {"id": trip_id, "name": trip_name, "currency": currency_code,
                 "participants": people, "expenses": [], "payments": [],
                 "budget": {"total_minor": None, "categories_minor": {}},
                 "created_at": _now()}
-        data["trips"][trip_id] = trip
+        data = {"trips": {trip_id: trip}, "_baseline_trips": {}}
         _save(data)
+        if owner_user_id:
+            with _database_connection() as connection:
+                connection.execute(
+                    "INSERT INTO trip_members(trip_id,user_id,participant_name,role,joined_at) VALUES(?,?,?,?,?)",
+                    (trip_id, owner_user_id, people[0], "owner", _now()),
+                )
     return {"trip_id": trip_id, "name": trip_name, "currency": currency_code,
             "participants": people}
 
@@ -275,7 +673,7 @@ def add_participant(trip_id: str, name: str) -> dict[str, Any]:
     if not participant:
         raise ValueError("Participant name cannot be empty")
     with _lock:
-        data = _load()
+        data = _load(trip_id)
         trip = _trip(data, trip_id)
         if any(person.casefold() == participant.casefold() for person in trip["participants"]):
             raise ValueError(f"'{participant}' is already a participant")
@@ -288,7 +686,7 @@ def add_participant(trip_id: str, name: str) -> dict[str, Any]:
 def remove_participant(trip_id: str, name: str) -> dict[str, str]:
     """Remove a participant only when no expense or settlement refers to them."""
     with _lock:
-        data = _load()
+        data = _load(trip_id)
         trip = _trip(data, trip_id)
         participant = _participant(trip, name)
         referenced = any(expense["paid_by"] == participant or participant in expense["shares_minor"]
@@ -311,7 +709,7 @@ def set_trip_budget(trip_id: str, amount: str | int | float | None,
         budget_category = _category(budget_category)
     amount_minor = None if amount is None else _amount_to_minor_units(amount)
     with _lock:
-        data = _load()
+        data = _load(trip_id)
         trip = _trip(data, trip_id)
         budget = trip.setdefault("budget", {"total_minor": None, "categories_minor": {}})
         if budget_category == "total":
@@ -337,12 +735,18 @@ def add_expense(trip_id: str, description: str, amount: str | int | float, paid_
         raise ValueError("Expense description cannot be empty")
     receipt = _receipt_fields(receipt_base64, receipt_mime_type)
     with _lock:
-        data = _load()
+        data = _load(trip_id)
         trip = _trip(data, trip_id)
         expense = _build_expense(trip, description, amount, paid_by, split_among, shares,
                                  currency, exchange_rate_to_trip, receipt, category, spent_on)
         trip["expenses"].append(expense)
         _save(data)
+        with _database_connection() as connection:
+            setting = connection.execute("SELECT approval_required FROM trip_settings WHERE trip_id=?", (trip_id,)).fetchone()
+            if setting and setting["approval_required"]:
+                members = connection.execute("SELECT user_id FROM trip_members WHERE trip_id=?", (trip_id,)).fetchall()
+                connection.executemany("INSERT OR IGNORE INTO expense_approvals(expense_id,user_id,status,note,updated_at) VALUES(?,?,?,?,?)",
+                                       [(expense["id"], row["user_id"], "pending", "", _now()) for row in members])
     return _expense_view(expense, trip)
 
 
@@ -360,7 +764,7 @@ def update_expense(trip_id: str, expense_id: str, description: str | None = None
         raise ValueError("Use either remove_receipt or receipt_base64, not both")
     replacement_receipt = _receipt_fields(receipt_base64, receipt_mime_type)
     with _lock:
-        data = _load()
+        data = _load(trip_id)
         trip = _trip(data, trip_id)
         old = _expense(trip, expense_id)
         new_description = (description if description is not None else old["description"]).strip()
@@ -400,6 +804,8 @@ def update_expense(trip_id: str, expense_id: str, description: str | None = None
         index = trip["expenses"].index(old)
         trip["expenses"][index] = new_expense
         _save(data)
+        with _database_connection() as connection:
+            connection.execute("UPDATE expense_approvals SET status='pending',note='',updated_at=? WHERE expense_id=?", (_now(), expense_id))
     return _expense_view(new_expense, trip)
 
 
@@ -407,7 +813,7 @@ def update_expense(trip_id: str, expense_id: str, description: str | None = None
 def delete_expense(trip_id: str, expense_id: str) -> dict[str, str]:
     """Permanently delete an expense and its attached receipt."""
     with _lock:
-        data = _load()
+        data = _load(trip_id)
         trip = _trip(data, trip_id)
         expense = _expense(trip, expense_id)
         trip["expenses"].remove(expense)
@@ -419,29 +825,46 @@ def delete_expense(trip_id: str, expense_id: str) -> dict[str, str]:
 def get_receipt(trip_id: str, expense_id: str) -> dict[str, str]:
     """Retrieve the base64 receipt image and its MIME type for an expense."""
     with _lock:
-        trip = _trip(_load(), trip_id)
-        expense = _expense(trip, expense_id)
-        receipt = expense.get("receipt")
-        if receipt is None:
+        _initialize_database()
+        with _database_connection() as connection:
+            row = connection.execute(
+                "SELECT receipt_mime_type,receipt_data_base64 FROM expenses WHERE trip_id=? AND id=?",
+                (trip_id, expense_id),
+            ).fetchone()
+        if row is None:
+            raise ValueError(f"Expense '{expense_id}' was not found")
+        if not row["receipt_mime_type"] or not row["receipt_data_base64"]:
             raise ValueError("This expense has no receipt image")
-        return receipt
+        return {"mime_type": row["receipt_mime_type"], "data_base64": row["receipt_data_base64"]}
 
 
 @server.tool()
-def list_trips() -> list[dict[str, Any]]:
+def list_trips(user_id: str | None = None) -> list[dict[str, Any]]:
     """List saved trips, participants, reporting currency, and expense counts."""
     with _lock:
-        data = _load()
+        _initialize_database()
+        with _database_connection() as connection:
+            visibility = "JOIN trip_members mine ON mine.trip_id=t.id AND mine.user_id=?" if user_id else ""
+            params = (user_id,) if user_id else ()
+            trips = connection.execute(
+                f"""SELECT t.id,t.name,t.currency,t.created_at,COUNT(DISTINCT e.id) AS expense_count
+                   FROM trips t {visibility} LEFT JOIN expenses e ON e.trip_id=t.id
+                   GROUP BY t.id,t.created_at ORDER BY t.created_at""", params
+            ).fetchall()
+            people = connection.execute("SELECT trip_id,name FROM participants ORDER BY trip_id,position").fetchall()
+        participants: dict[str, list[str]] = {}
+        for person in people:
+            participants.setdefault(person["trip_id"], []).append(person["name"])
         return [{"trip_id": trip["id"], "name": trip["name"], "currency": trip["currency"],
-                 "participants": trip["participants"], "expense_count": len(trip["expenses"])}
-                for trip in data["trips"].values()]
+                 "participants": participants.get(trip["id"], []), "expense_count": trip["expense_count"]}
+                for trip in trips]
 
 
 @server.tool()
 def list_expenses(trip_id: str) -> list[dict[str, Any]]:
     """List a trip's expenses, splits, currencies, conversion rates, and receipt availability."""
     with _lock:
-        trip = _trip(_load(), trip_id)
+        trip = _trip(_load(trip_id), trip_id)
         return [_expense_view(expense, trip) for expense in trip["expenses"]]
 
 
@@ -449,11 +872,13 @@ def list_expenses(trip_id: str) -> list[dict[str, Any]]:
 def get_budget_summary(trip_id: str) -> dict[str, Any]:
     """Compare trip and category budgets with current spending in the trip's reporting currency."""
     with _lock:
-        trip = _trip(_load(), trip_id)
+        trip = _trip(_load(trip_id), trip_id)
         budget = trip.get("budget", {"total_minor": None, "categories_minor": {}})
         by_category: dict[str, int] = {}
         total_spent = 0
         for expense in trip["expenses"]:
+            if not _is_expense_approved(trip, expense):
+                continue
             amount_minor = expense["trip_amount_minor"]
             total_spent += amount_minor
             category = expense.get("category", "other")
@@ -477,7 +902,7 @@ def get_budget_summary(trip_id: str) -> dict[str, Any]:
 def export_trip_csv(trip_id: str) -> dict[str, str | int]:
     """Export expenses as CSV text with original and converted amounts and split details."""
     with _lock:
-        trip = _trip(_load(), trip_id)
+        trip = _trip(_load(trip_id), trip_id)
         expenses = list(trip["expenses"])
         trip_name = trip["name"]
         reporting_currency = trip["currency"]
@@ -505,6 +930,8 @@ def export_trip_csv(trip_id: str) -> dict[str, str | int]:
 def _calculate_balances(trip: dict[str, Any]) -> dict[str, int]:
     balances = {person: 0 for person in trip["participants"]}
     for expense in trip["expenses"]:
+        if not _is_expense_approved(trip, expense):
+            continue
         balances[expense["paid_by"]] += expense["trip_amount_minor"]
         for person, share in expense["trip_shares_minor"].items():
             balances[person] -= share
@@ -514,13 +941,20 @@ def _calculate_balances(trip: dict[str, Any]) -> dict[str, int]:
     return balances
 
 
+def _is_expense_approved(trip: dict[str, Any], expense: dict[str, Any]) -> bool:
+    if not trip.get("_approval_required") or expense.get("created_at", "") < (trip.get("_approval_since") or ""):
+        return True
+    approvals = trip.get("_expense_approvals", {}).get(expense["id"], {})
+    return bool(approvals) and all(item["status"] == "approved" for item in approvals.values())
+
+
 @server.tool()
 def record_settlement(trip_id: str, paid_by: str, paid_to: str,
                       amount: str | int | float, note: str = "") -> dict[str, Any]:
     """Record a repayment in the trip currency between a current debtor and creditor."""
     amount_minor = _amount_to_minor_units(amount)
     with _lock:
-        data = _load()
+        data = _load(trip_id)
         trip = _trip(data, trip_id)
         sender = _participant(trip, paid_by)
         recipient = _participant(trip, paid_to)
@@ -545,7 +979,7 @@ def record_settlement(trip_id: str, paid_by: str, paid_to: str,
 def list_settlements(trip_id: str) -> list[dict[str, Any]]:
     """List recorded reimbursements for a trip."""
     with _lock:
-        trip = _trip(_load(), trip_id)
+        trip = _trip(_load(trip_id), trip_id)
         return [{"settlement_id": payment["id"], "paid_by": payment["paid_by"],
                  "paid_to": payment["paid_to"], "amount": _money(payment["amount_minor"], trip["currency"]),
                  "note": payment.get("note", ""), "created_at": payment.get("created_at")}
@@ -556,7 +990,7 @@ def list_settlements(trip_id: str) -> list[dict[str, Any]]:
 def get_balances(trip_id: str) -> dict[str, Any]:
     """Calculate net balances in the trip's reporting currency and suggest repayments."""
     with _lock:
-        trip = _trip(_load(), trip_id)
+        trip = _trip(_load(trip_id), trip_id)
         balances = _calculate_balances(trip)
 
     debtors = [[person, -value] for person, value in balances.items() if value < 0]
@@ -580,44 +1014,689 @@ def get_balances(trip_id: str) -> dict[str, Any]:
             "settlements": settlements}
 
 
+def _password_hash(password: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 310_000)
+    return f"pbkdf2_sha256${salt.hex()}${digest.hex()}"
+
+
+def _password_matches(password: str, encoded: str) -> bool:
+    try:
+        kind, salt, expected = encoded.split("$", 2)
+        return kind == "pbkdf2_sha256" and hmac.compare_digest(
+            _password_hash(password, bytes.fromhex(salt)).split("$")[-1], expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def _issue_session(user_id: str) -> tuple[str, str]:
+    token = secrets.token_urlsafe(40)
+    created = datetime.now(timezone.utc)
+    expires = (created + timedelta(days=30)).isoformat(timespec="seconds")
+    with _database_connection() as connection:
+        connection.execute("INSERT INTO auth_sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,?,?)",
+                           (hashlib.sha256(token.encode()).hexdigest(), user_id, expires,
+                            created.isoformat(timespec="seconds")))
+    return token, expires
+
+
+def _session_user(token: str) -> str | None:
+    if not token:
+        return None
+    _initialize_database()
+    with _database_connection() as connection:
+        row = connection.execute("SELECT user_id,expires_at FROM auth_sessions WHERE token_hash=?",
+                                 (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+    if not row or row["expires_at"] <= _now():
+        return None
+    return row["user_id"]
+
+
 class _BearerAuthMiddleware:
-    """Small shared-token gate for a hosted instance; use only behind HTTPS."""
+    """Shared workspace token plus per-user sessions and trip-role checks."""
 
     def __init__(self, app: Any, token: str) -> None:
         self.app = app
         self.token = token.encode("utf-8")
+        redis_url = os.environ.get("EXPENSE_SPLITTER_REDIS_URL", "").strip()
+        if redis_url and redis_async is None:
+            raise RuntimeError("Shared rate limiting requires the redis package.")
+        self.rate_limit_redis = redis_async.from_url(redis_url, decode_responses=True) if redis_url else None
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         path = scope.get("path", "")
-        if scope["type"] == "http" and (path == "/mcp" or path.startswith("/mcp/")
-                                          or path == "/api" or path.startswith("/api/")):
-            headers = dict(scope.get("headers", []))
-            authorization = headers.get(b"authorization", b"")
-            supplied = authorization.removeprefix(b"Bearer ")
-            if not authorization.startswith(b"Bearer ") or not hmac.compare_digest(supplied, self.token):
-                body = b'{"error":"unauthorized"}'
-                await send({"type": "http.response.start", "status": 401,
-                            "headers": [(b"content-type", b"application/json"),
-                                        (b"content-length", str(len(body)).encode())]})
-                await send({"type": "http.response.body", "body": body})
+        protected = scope["type"] == "http" and (path == "/mcp" or path.startswith("/mcp/")
+                                                    or path == "/api" or path.startswith("/api/"))
+        if not protected:
+            await self.app(scope, receive, send)
+            return
+        if path in {"/api/auth/register", "/api/auth/login"}:
+            client = scope.get("client") or ("unknown", 0)
+            if os.environ.get("EXPENSE_SPLITTER_TRUST_PROXY_HEADERS") == "1":
+                forwarded_for = dict(scope.get("headers", [])).get(b"x-forwarded-for", b"").decode("ascii", "ignore")
+                if forwarded_for:
+                    candidate = forwarded_for.split(",", 1)[0].strip()
+                    try:
+                        import ipaddress
+                        client = (str(ipaddress.ip_address(candidate)), 0)
+                    except ValueError:
+                        pass
+            now = time.monotonic()
+            key = f"{client[0]}:{path}"
+            if self.rate_limit_redis:
+                try:
+                    attempts = await self.rate_limit_redis.incr("expense-splitter:auth:" + key)
+                    if attempts == 1:
+                        await self.rate_limit_redis.expire("expense-splitter:auth:" + key, 300)
+                    limited = attempts > 12
+                except Exception:
+                    await self._reject(send, 503, "Shared authentication rate limiting is unavailable. Try again shortly.")
+                    return
+            else:
+                with _auth_attempts_lock:
+                    recent = [stamp for stamp in _auth_attempts.get(key, []) if now - stamp < 300]
+                    limited = len(recent) >= 12
+                    if not limited:
+                        recent.append(now)
+                        _auth_attempts[key] = recent
+            if limited:
+                await self._reject(send, 429, "Too many authentication attempts. Try again in a few minutes.")
                 return
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers", []))
+        authorization = headers.get(b"authorization", b"")
+        supplied = authorization.removeprefix(b"Bearer ").decode("utf-8", "ignore") if authorization.startswith(b"Bearer ") else ""
+        is_admin = bool(supplied) and hmac.compare_digest(supplied.encode(), self.token)
+        user_id = None if is_admin else _session_user(supplied)
+        if not is_admin and not user_id:
+            await self._reject(send, 401, "Sign in to continue.")
+            return
+        if path.startswith("/mcp") and not is_admin:
+            await self._reject(send, 403, "Account sessions are for the trip interface; use the workspace token for MCP.")
+            return
+        if path.startswith("/api/admin/") and not is_admin:
+            await self._reject(send, 403, "Workspace administrator access is required.")
+            return
+        scope.setdefault("state", {})["user_id"] = user_id
+        scope["state"]["is_workspace_admin"] = is_admin
+        is_claim = path.endswith("/claim")
+        match = None if path == "/api/trips/restore" or is_claim else re.match(r"^/api/trips/([^/]+)", path)
+        if user_id and match:
+            trip_id = match.group(1)
+            _initialize_database()
+            with _database_connection() as connection:
+                membership = connection.execute("SELECT role FROM trip_members WHERE trip_id=? AND user_id=?",
+                                                (trip_id, user_id)).fetchone()
+            if not membership:
+                await self._reject(send, 403, "You do not have access to this trip.")
+                return
+            role = membership["role"]
+            method = scope.get("method", "GET").upper()
+            owner_only = path.endswith("/invites") or "/members/" in path or path.endswith("/backup") or path.endswith("/settings") or path.endswith("/contacts") or path.endswith("/final-settlement")
+            if owner_only and method not in {"GET", "HEAD"} and role != "owner":
+                await self._reject(send, 403, "Only the trip owner can manage this setting.")
+                return
+            if method not in {"GET", "HEAD", "OPTIONS"} and role == "viewer":
+                await self._reject(send, 403, "Your trip role only allows viewing.")
+                return
+        elif user_id and path == "/api/trips" and scope.get("method", "GET").upper() != "GET":
+            pass
         await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _reject(send: Any, status: int, message: str) -> None:
+        body = json.dumps({"error": message}).encode()
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json"),
+                                (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+
+class _SecurityHeadersMiddleware:
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                existing = {key.lower() for key, _ in headers}
+                for key, value in ((b"x-content-type-options", b"nosniff"),
+                                   (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                                   (b"x-frame-options", b"DENY"),
+                                   (b"permissions-policy", b"camera=(), microphone=(), geolocation=()")):
+                    if key not in existing:
+                        headers.append((key, value))
+                message["headers"] = headers
+            await send(message)
+        await self.app(scope, receive, send_with_headers)
 
 
 def _api_error(exc: Exception) -> JSONResponse:
     return JSONResponse({"error": str(exc)}, status_code=400)
 
 
+def _request_user_id(request: Request) -> str | None:
+    return request.scope.get("state", {}).get("user_id")
+
+
+def _record_audit(trip_id: str, user_id: str | None, action: str,
+                  target_id: str | None = None, details: dict[str, Any] | None = None) -> None:
+    actor = "Workspace admin"
+    with _database_connection() as connection:
+        if user_id:
+            row = connection.execute("SELECT participant_name FROM trip_members WHERE trip_id=? AND user_id=?", (trip_id, user_id)).fetchone()
+            if row:
+                actor = row["participant_name"]
+        connection.execute("INSERT INTO audit_log(id,trip_id,user_id,actor_name,action,target_id,details_json,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                           (str(uuid.uuid4()), trip_id, user_id, actor, action, target_id,
+                            json.dumps(details or {}, ensure_ascii=False), _now()))
+
+
+def _notify_trip(trip_id: str, user_id: str | None, message: str) -> None:
+    if not user_id:
+        return
+    with _database_connection() as connection:
+        people = connection.execute("SELECT user_id FROM trip_members WHERE trip_id=? AND user_id<>?", (trip_id, user_id)).fetchall()
+        connection.executemany("INSERT INTO notifications(id,user_id,trip_id,message,created_at) VALUES(?,?,?,?,?)",
+                               [(str(uuid.uuid4()), item["user_id"], trip_id, message, _now()) for item in people])
+
+
+async def _api_auth(request: Request) -> JSONResponse:
+    operation = request.path_params["operation"]
+    if operation == "me":
+        user_id = _request_user_id(request)
+        if not user_id:
+            return JSONResponse({"workspace_admin": True})
+        with _database_connection() as connection:
+            user = connection.execute("SELECT id,email,display_name FROM users WHERE id=?", (user_id,)).fetchone()
+        return JSONResponse(dict(user) if user else {"error": "Account not found"}, status_code=200 if user else 404)
+    if operation == "logout":
+        supplied = request.headers.get("authorization", "").removeprefix("Bearer ")
+        with _database_connection() as connection:
+            connection.execute("DELETE FROM auth_sessions WHERE token_hash=?",
+                               (hashlib.sha256(supplied.encode()).hexdigest(),))
+        return JSONResponse({"status": "signed out"})
+    try:
+        body = await request.json()
+        email = str(body.get("email", "")).strip().lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+            raise ValueError("Enter a valid email address")
+        password = str(body.get("password", ""))
+        if operation == "register":
+            display_name = str(body.get("display_name", "")).strip()
+            if len(display_name) < 2:
+                raise ValueError("Enter your name")
+            if len(password) < 10:
+                raise ValueError("Use a password with at least 10 characters")
+            user_id = str(uuid.uuid4())
+            try:
+                with _database_connection() as connection:
+                    connection.execute("INSERT INTO users(id,email,display_name,password_hash,created_at) VALUES(?,?,?,?,?)",
+                                       (user_id, email, display_name[:80], _password_hash(password), _now()))
+            except DatabaseIntegrityErrors as exc:
+                raise ValueError("An account already uses that email") from exc
+        else:
+            with _database_connection() as connection:
+                user = connection.execute("SELECT id,password_hash FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+            if not user or not _password_matches(password, user["password_hash"]):
+                raise ValueError("Email or password is incorrect")
+            user_id = user["id"]
+        token, expires_at = _issue_session(user_id)
+        with _database_connection() as connection:
+            user = connection.execute("SELECT id,email,display_name FROM users WHERE id=?", (user_id,)).fetchone()
+        return JSONResponse({"token": token, "expires_at": expires_at, "user": dict(user)}, status_code=201 if operation == "register" else 200)
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_invites(request: Request) -> JSONResponse:
+    trip_id = request.path_params.get("trip_id")
+    try:
+        if request.method == "POST":
+            body = await request.json()
+            participant = str(body.get("participant_name", "")).strip()
+            role = str(body.get("role", "editor")).lower()
+            email = str(body.get("email", "")).strip().lower() or None
+            if role not in {"editor", "viewer"}:
+                raise ValueError("Invite role must be editor or viewer")
+            trip = _trip(_load(trip_id), trip_id)
+            participant = _participant(trip, participant)
+            raw_token = secrets.token_urlsafe(32)
+            expires = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(timespec="seconds")
+            user_id = _request_user_id(request)
+            with _database_connection() as connection:
+                connection.execute("INSERT INTO trip_invites(token_hash,trip_id,participant_name,role,invited_email,invited_by,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                                   (hashlib.sha256(raw_token.encode()).hexdigest(), trip_id, participant, role, email, user_id, expires, _now()))
+            return JSONResponse({"invite_url": f"{str(request.base_url).rstrip('/')}/?invite={raw_token}",
+                                 "participant_name": participant, "role": role, "expires_at": expires}, status_code=201)
+        with _database_connection() as connection:
+            rows = connection.execute("SELECT participant_name,role,invited_email,expires_at,accepted_at,created_at FROM trip_invites WHERE trip_id=? ORDER BY created_at DESC", (trip_id,)).fetchall()
+        return JSONResponse([dict(row) for row in rows])
+    except (ValueError, KeyError, TypeError, *DatabaseIntegrityErrors) as exc:
+        return _api_error(exc)
+
+
+async def _api_membership(request: Request) -> JSONResponse:
+    user_id = _request_user_id(request)
+    if not user_id:
+        return JSONResponse({"role": "workspace_admin"})
+    with _database_connection() as connection:
+        row = connection.execute("SELECT participant_name,role FROM trip_members WHERE trip_id=? AND user_id=?",
+                                 (request.path_params["trip_id"], user_id)).fetchone()
+    return JSONResponse(dict(row) if row else {"error": "Not a trip member"}, status_code=200 if row else 404)
+
+
+async def _api_claim_trip(request: Request) -> JSONResponse:
+    try:
+        workspace_token = request.headers.get("x-workspace-token", "")
+        configured_token = os.environ.get("EXPENSE_SPLITTER_TOKEN", "").encode("utf-8")
+        if not workspace_token or not hmac.compare_digest(workspace_token.encode("utf-8"), configured_token):
+            raise ValueError("The workspace admin token was not accepted")
+        user_id = _request_user_id(request)
+        if not user_id:
+            raise ValueError("Sign in with your account before linking a trip")
+        trip_id = request.path_params["trip_id"]
+        body = await request.json()
+        trip = _trip(_load(trip_id), trip_id)
+        participant = _participant(trip, str(body.get("participant_name", "")))
+        with _database_connection() as connection:
+            members = connection.execute("SELECT COUNT(*) FROM trip_members WHERE trip_id=?", (trip_id,)).fetchone()[0]
+            if members:
+                raise ValueError("This trip is already linked to an account")
+            connection.execute("INSERT INTO trip_members(trip_id,user_id,participant_name,role,joined_at) VALUES(?,?,?,?,?)",
+                               (trip_id, user_id, participant, "owner", _now()))
+        _record_audit(trip_id, user_id, "linked existing trip to account")
+        return JSONResponse({"trip_id": trip_id, "participant_name": participant, "role": "owner"})
+    except (ValueError, KeyError, TypeError, *DatabaseIntegrityErrors) as exc:
+        return _api_error(exc)
+
+
+async def _api_claimable_trips(request: Request) -> JSONResponse:
+    if not request.scope.get("state", {}).get("is_workspace_admin"):
+        return JSONResponse({"error": "Workspace admin token required"}, status_code=403)
+    with _database_connection() as connection:
+        rows = connection.execute("SELECT t.id,t.name,t.currency FROM trips t WHERE NOT EXISTS(SELECT 1 FROM trip_members m WHERE m.trip_id=t.id) ORDER BY t.rowid").fetchall()
+        people = connection.execute("SELECT trip_id,name FROM participants ORDER BY trip_id,position").fetchall()
+    participants: dict[str, list[str]] = {}
+    for row in people:
+        participants.setdefault(row["trip_id"], []).append(row["name"])
+    return JSONResponse([{"trip_id": row["id"], "name": row["name"], "currency": row["currency"],
+                          "participants": participants.get(row["id"], [])} for row in rows])
+
+
+async def _api_accept_invite(request: Request) -> JSONResponse:
+    try:
+        token = str((await request.json()).get("token", ""))
+        user_id = _request_user_id(request)
+        if not token or not user_id:
+            raise ValueError("Sign in and provide a valid invitation")
+        with _database_connection() as connection:
+            invite = connection.execute("SELECT * FROM trip_invites WHERE token_hash=?",
+                                        (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+            user = connection.execute("SELECT email FROM users WHERE id=?", (user_id,)).fetchone()
+            if not invite or invite["accepted_at"] or invite["expires_at"] <= _now():
+                raise ValueError("This invitation is invalid, expired, or already used")
+            if invite["invited_email"] and invite["invited_email"].casefold() != user["email"].casefold():
+                raise ValueError("Sign in with the email address this invitation was sent to")
+            connection.execute("INSERT INTO trip_members(trip_id,user_id,participant_name,role,joined_at) VALUES(?,?,?,?,?)",
+                               (invite["trip_id"], user_id, invite["participant_name"], invite["role"], _now()))
+            connection.execute("UPDATE trip_invites SET accepted_at=? WHERE token_hash=?", (_now(), hashlib.sha256(token.encode()).hexdigest()))
+            connection.execute("INSERT INTO notifications(id,user_id,trip_id,message,created_at) VALUES(?,?,?,?,?)",
+                               (str(uuid.uuid4()), invite["invited_by"], invite["trip_id"], f"{user['email']} joined as {invite['participant_name']}.", _now()))
+        return JSONResponse({"trip_id": invite["trip_id"], "participant_name": invite["participant_name"], "role": invite["role"]})
+    except (ValueError, KeyError, TypeError, *DatabaseIntegrityErrors) as exc:
+        return _api_error(exc)
+
+
+async def _api_comments(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    try:
+        if request.method == "POST":
+            body = await request.json()
+            message = str(body.get("body", "")).strip()
+            if not message or len(message) > 2000:
+                raise ValueError("Comment must contain 1 to 2000 characters")
+            user_id = _request_user_id(request)
+            expense_id = body.get("expense_id")
+            with _database_connection() as connection:
+                member = connection.execute("SELECT participant_name FROM trip_members WHERE trip_id=? AND user_id=?", (trip_id, user_id)).fetchone()
+                if expense_id and not connection.execute("SELECT 1 FROM expenses WHERE id=? AND trip_id=?", (expense_id, trip_id)).fetchone():
+                    raise ValueError("Expense was not found in this trip")
+                comment_id = str(uuid.uuid4())
+                connection.execute("INSERT INTO trip_comments(id,trip_id,user_id,author_name,expense_id,body,created_at) VALUES(?,?,?,?,?,?,?)",
+                                   (comment_id, trip_id, user_id, member["participant_name"], expense_id, message, _now()))
+                notify = connection.execute("SELECT user_id FROM trip_members WHERE trip_id=? AND user_id<>?", (trip_id, user_id)).fetchall()
+                connection.executemany("INSERT INTO notifications(id,user_id,trip_id,message,created_at) VALUES(?,?,?,?,?)",
+                                       [(str(uuid.uuid4()), row["user_id"], trip_id,
+                                         f"{member['participant_name']} commented in the trip.", _now()) for row in notify])
+            return JSONResponse({"comment_id": comment_id, "author": member["participant_name"], "body": message, "created_at": _now()}, status_code=201)
+        with _database_connection() as connection:
+            rows = connection.execute("SELECT id AS comment_id,author_name AS author,expense_id,body,created_at FROM trip_comments WHERE trip_id=? ORDER BY created_at", (trip_id,)).fetchall()
+        return JSONResponse([dict(row) for row in rows])
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_notifications(request: Request) -> JSONResponse:
+    user_id = _request_user_id(request)
+    if not user_id:
+        return JSONResponse([])
+    with _database_connection() as connection:
+        if request.method == "GET":
+            rows = connection.execute("SELECT id,trip_id,message,read_at,created_at FROM notifications WHERE user_id=? ORDER BY created_at DESC LIMIT 100", (user_id,)).fetchall()
+            return JSONResponse([dict(row) for row in rows])
+        notification_id = request.path_params.get("notification_id")
+        connection.execute("UPDATE notifications SET read_at=? WHERE id=? AND user_id=?", (_now(), notification_id, user_id))
+    return JSONResponse({"status": "read"})
+
+
+async def _api_itinerary(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    try:
+        if request.method == "POST":
+            body = await request.json()
+            title = str(body.get("title", "")).strip()
+            if not title:
+                raise ValueError("Itinerary item needs a title")
+            item_id = str(uuid.uuid4())
+            with _database_connection() as connection:
+                connection.execute("INSERT INTO itinerary_items(id,trip_id,title,starts_at,location,notes,booking_reference,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                                   (item_id, trip_id, title[:120], body.get("starts_at"), str(body.get("location", ""))[:200],
+                                    str(body.get("notes", ""))[:2000], str(body.get("booking_reference", ""))[:100], _now()))
+            _record_audit(trip_id, _request_user_id(request), "added itinerary item", item_id, {"title": title})
+            return JSONResponse({"item_id": item_id, "title": title}, status_code=201)
+        if request.method == "DELETE":
+            with _database_connection() as connection:
+                connection.execute("DELETE FROM itinerary_items WHERE id=? AND trip_id=?", (request.path_params["item_id"], trip_id))
+            _record_audit(trip_id, _request_user_id(request), "removed itinerary item", request.path_params["item_id"])
+            return JSONResponse({"status": "deleted"})
+        with _database_connection() as connection:
+            rows = connection.execute("SELECT id AS item_id,title,starts_at,location,notes,booking_reference FROM itinerary_items WHERE trip_id=? ORDER BY starts_at,created_at", (trip_id,)).fetchall()
+        return JSONResponse([dict(row) for row in rows])
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_person_budgets(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    try:
+        if request.method == "PUT":
+            body = await request.json()
+            person = str(body.get("participant_name", "")).strip()
+            trip = _trip(_load(trip_id), trip_id)
+            person = _participant(trip, person)
+            amount = _amount_to_minor_units(body["amount"])
+            with _database_connection() as connection:
+                connection.execute("INSERT INTO person_budgets(trip_id,participant_name,amount_minor) VALUES(?,?,?) ON CONFLICT(trip_id,participant_name) DO UPDATE SET amount_minor=excluded.amount_minor", (trip_id, person, amount))
+            _record_audit(trip_id, _request_user_id(request), "updated personal budget", details={"participant": person})
+        trip = _trip(_load(trip_id), trip_id)
+        spent = {person: 0 for person in trip["participants"]}
+        for expense in trip["expenses"]:
+            if not _is_expense_approved(trip, expense):
+                continue
+            for person, amount in expense["trip_shares_minor"].items():
+                spent[person] += amount
+        with _database_connection() as connection:
+            limits = {row["participant_name"]: row["amount_minor"] for row in connection.execute("SELECT participant_name,amount_minor FROM person_budgets WHERE trip_id=?", (trip_id,))}
+        return JSONResponse({person: {"budget": _money(limits[person], trip["currency"]) if person in limits else None,
+                                      "spent": _money(spent[person], trip["currency"]),
+                                      "over_budget": person in limits and spent[person] > limits[person]}
+                             for person in trip["participants"]})
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_recurring(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    try:
+        if request.method == "POST":
+            body = await request.json()
+            description = str(body.get("description", "")).strip()
+            if not description:
+                raise ValueError("Recurring expense needs a description")
+            interval = int(body.get("interval_days", 30))
+            if not 1 <= interval <= 365:
+                raise ValueError("Repeat interval must be from 1 to 365 days")
+            trip = _trip(_load(trip_id), trip_id)
+            payer = _participant(trip, str(body.get("paid_by", "")))
+            currency = _currency(body.get("currency", trip["currency"]))
+            amount_minor = _amount_to_minor_units(body["amount"])
+            rate = _decimal(body.get("exchange_rate_to_trip", "1"), "Exchange rate")
+            if rate <= 0 or (currency == trip["currency"] and rate != 1):
+                raise ValueError("Enter a positive exchange rate (use 1 for the trip currency)")
+            participants = body.get("split_among", trip["participants"])
+            split_among = [_participant(trip, person) for person in participants]
+            if not split_among:
+                raise ValueError("Choose at least one participant")
+            next_date = _iso_date(body.get("next_date"))
+            recurring_id = str(uuid.uuid4())
+            with _database_connection() as connection:
+                connection.execute("INSERT INTO recurring_expenses(id,trip_id,description,amount_minor,currency,exchange_rate_to_trip,paid_by,category,interval_days,next_date,split_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                                   (recurring_id, trip_id, description, amount_minor, currency, str(rate), payer,
+                                    _category(body.get("category", "other")), interval, next_date,
+                                    json.dumps(split_among), _now()))
+            _record_audit(trip_id, _request_user_id(request), "scheduled recurring expense", recurring_id, {"description": description})
+        elif request.method == "DELETE":
+            with _database_connection() as connection:
+                connection.execute("DELETE FROM recurring_expenses WHERE id=? AND trip_id=?", (request.path_params["recurring_id"], trip_id))
+            return JSONResponse({"status": "deleted"})
+        else:
+            # Materialize due entries while holding the process lock so concurrent viewers cannot duplicate a run.
+            today = date.today().isoformat()
+            with _lock:
+                with _database_connection() as connection:
+                    due = connection.execute("SELECT * FROM recurring_expenses WHERE trip_id=? AND next_date<=? ORDER BY next_date", (trip_id, today)).fetchall()
+                for item in due:
+                    run_count = 0
+                    next_date = date.fromisoformat(item["next_date"])
+                    while next_date.isoformat() <= today and run_count < 12:
+                        add_expense(trip_id, item["description"], str(Decimal(item["amount_minor"]) / 100),
+                                    item["paid_by"], json.loads(item["split_json"]), None,
+                                    item["currency"], item["exchange_rate_to_trip"],
+                                    category=item["category"], spent_on=next_date.isoformat())
+                        next_date += timedelta(days=item["interval_days"])
+                        run_count += 1
+                    with _database_connection() as connection:
+                        connection.execute("UPDATE recurring_expenses SET next_date=? WHERE id=?", (next_date.isoformat(), item["id"]))
+        with _database_connection() as connection:
+            rows = connection.execute("SELECT id AS recurring_id,description,amount_minor,currency,exchange_rate_to_trip,paid_by,category,interval_days,next_date,split_json FROM recurring_expenses WHERE trip_id=? ORDER BY next_date", (trip_id,)).fetchall()
+        return JSONResponse([{**dict(row), "amount": _money(row["amount_minor"], row["currency"]),
+                              "split_among": json.loads(row["split_json"])} for row in rows])
+    except (ValueError, KeyError, TypeError, *DatabaseIntegrityErrors) as exc:
+        return _api_error(exc)
+
+
+async def _api_audit(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    with _database_connection() as connection:
+        rows = connection.execute("SELECT actor_name,action,target_id,details_json,created_at FROM audit_log WHERE trip_id=? ORDER BY created_at DESC LIMIT 200", (trip_id,)).fetchall()
+    return JSONResponse([{**dict(row), "details": json.loads(row["details_json"])} for row in rows])
+
+
+async def _api_backup(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    trip = copy.deepcopy(_trip(_load(trip_id), trip_id))
+    with _database_connection() as connection:
+        itinerary = [dict(row) for row in connection.execute("SELECT title,starts_at,location,notes,booking_reference FROM itinerary_items WHERE trip_id=? ORDER BY starts_at", (trip_id,))]
+        person_budgets = [dict(row) for row in connection.execute("SELECT participant_name,amount_minor FROM person_budgets WHERE trip_id=?", (trip_id,))]
+        recurring = [dict(row) for row in connection.execute("SELECT description,amount_minor,currency,exchange_rate_to_trip,paid_by,category,interval_days,next_date,split_json FROM recurring_expenses WHERE trip_id=?", (trip_id,))]
+    return JSONResponse({"backup_version": 1, "exported_at": _now(), "trip": trip,
+                         "itinerary": itinerary, "person_budgets": person_budgets, "recurring": recurring})
+
+
+async def _api_restore_backup(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+        if body.get("backup_version") != 1 or not isinstance(body.get("trip"), dict):
+            raise ValueError("Choose a valid Budget Splitter backup file")
+        backup_trip = copy.deepcopy(body["trip"])
+        source_id = str(backup_trip.get("id", "import"))
+        upgraded = _upgrade_trip_data({"trips": {source_id: backup_trip}})["trips"][source_id]
+        user_id = _request_user_id(request)
+        if user_id:
+            with _database_connection() as connection:
+                user = connection.execute("SELECT display_name FROM users WHERE id=?", (user_id,)).fetchone()
+            if not any(name.casefold() == user["display_name"].casefold() for name in upgraded["participants"]):
+                upgraded["participants"].insert(0, user["display_name"])
+        new_id = str(uuid.uuid4())
+        upgraded["id"] = new_id
+        upgraded["name"] = f"{upgraded['name']} (restored)"[:80]
+        upgraded["created_at"] = _now()
+        for expense in upgraded["expenses"]:
+            expense["id"] = str(uuid.uuid4())
+        for payment in upgraded["payments"]:
+            payment["id"] = str(uuid.uuid4())
+        data = {"trips": {new_id: upgraded}, "_baseline_trips": {}}
+        with _lock:
+            _save(data)
+            if user_id:
+                with _database_connection() as connection:
+                    connection.execute("INSERT INTO trip_members(trip_id,user_id,participant_name,role,joined_at) VALUES(?,?,?,?,?)",
+                                       (new_id, user_id, upgraded["participants"][0], "owner", _now()))
+                    for row in body.get("itinerary", []):
+                        connection.execute("INSERT INTO itinerary_items(id,trip_id,title,starts_at,location,notes,booking_reference,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                                           (str(uuid.uuid4()), new_id, str(row.get("title", ""))[:120], row.get("starts_at"), str(row.get("location", ""))[:200], str(row.get("notes", ""))[:2000], str(row.get("booking_reference", ""))[:100], _now()))
+                    for row in body.get("person_budgets", []):
+                        connection.execute("INSERT INTO person_budgets(trip_id,participant_name,amount_minor) VALUES(?,?,?)", (new_id, row["participant_name"], int(row["amount_minor"])))
+                    for row in body.get("recurring", []):
+                        connection.execute("INSERT INTO recurring_expenses(id,trip_id,description,amount_minor,currency,exchange_rate_to_trip,paid_by,category,interval_days,next_date,split_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                                           (str(uuid.uuid4()), new_id, row["description"], int(row["amount_minor"]), row["currency"], row.get("exchange_rate_to_trip", "1"), row["paid_by"], row["category"], int(row["interval_days"]), row["next_date"], row["split_json"], _now()))
+        _record_audit(new_id, user_id, "restored trip backup", details={"source_trip": backup_trip.get("name")})
+        return JSONResponse({"trip_id": new_id, "name": upgraded["name"], "currency": upgraded["currency"], "participants": upgraded["participants"]}, status_code=201)
+    except (ValueError, KeyError, TypeError, *DatabaseIntegrityErrors) as exc:
+        return _api_error(exc)
+
+
 async def _ui_index(request: Request) -> FileResponse:
     return FileResponse(_WEB_DIR / "index.html")
 
 
+async def _ui_manifest(request: Request) -> FileResponse:
+    return FileResponse(_WEB_DIR / "manifest.webmanifest", media_type="application/manifest+json")
+
+
+async def _ui_service_worker(request: Request) -> FileResponse:
+    return FileResponse(_WEB_DIR / "sw.js", media_type="application/javascript")
+
+
+async def _healthz(request: Request) -> JSONResponse:
+    try:
+        _initialize_database()
+        with _database_connection() as connection:
+            connection.execute("SELECT 1").fetchone()
+        return JSONResponse({"status": "ok", "database": "ok", "time": _now()})
+    except Exception:
+        return JSONResponse({"status": "unavailable", "database": "unavailable"}, status_code=503)
+
+
+async def _api_admin_backup(request: Request) -> FileResponse:
+    _initialize_database()
+    descriptor, filename = tempfile.mkstemp(prefix="trip-expense-backup-", suffix=".sqlite3")
+    os.close(descriptor)
+    try:
+        if DATABASE_URL:
+            parts = urlsplit(DATABASE_URL)
+            pg_dump = shutil.which("pg_dump")
+            if not pg_dump:
+                raise RuntimeError("PostgreSQL backups require pg_dump to be installed on the app host.")
+            env = os.environ.copy()
+            env.update({"PGHOST": parts.hostname or "", "PGPORT": str(parts.port or 5432),
+                        "PGUSER": unquote(parts.username or ""), "PGPASSWORD": unquote(parts.password or ""),
+                        "PGDATABASE": unquote(parts.path.lstrip("/"))})
+            for key, value in parse_qsl(parts.query):
+                if key.lower() == "sslmode":
+                    env["PGSSLMODE"] = value
+            subprocess.run([pg_dump, "--format=custom", "--file", filename], env=env,
+                           capture_output=True, text=True, timeout=180, check=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            return FileResponse(filename, media_type="application/octet-stream", filename=f"trip-expense-backup-{stamp}.dump",
+                                background=BackgroundTask(os.unlink, filename))
+        source = sqlite3.connect(f"file:{DATABASE_FILE.resolve().as_posix()}?mode=ro", uri=True, timeout=20)
+        destination = sqlite3.connect(filename, timeout=20)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        return FileResponse(filename, media_type="application/vnd.sqlite3", filename=f"trip-expense-backup-{stamp}.sqlite3",
+                            background=BackgroundTask(os.unlink, filename))
+    except Exception:
+        if os.path.exists(filename):
+            os.unlink(filename)
+        raise
+
+
+def _validated_contact(email_value: Any, phone_value: Any, *, require_one: bool = False) -> tuple[str, str]:
+    email = str(email_value or "").strip()
+    phone = str(phone_value or "").strip()
+    if email and (len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)):
+        raise ValueError("Enter a valid email address")
+    if phone:
+        # Accept common human formatting while storing a normalized international
+        # number. A leading 00 is the international dialing prefix in many countries.
+        if not re.fullmatch(r"(?:\+|00)?[0-9\s().-]+", phone):
+            raise ValueError("Enter an international phone number using its country calling code")
+        compact = re.sub(r"[\s().-]", "", phone)
+        if compact.startswith("00"):
+            compact = "+" + compact[2:]
+        elif not compact.startswith("+"):
+            raise ValueError("Start the phone number with + and its country calling code (or use the international 00 prefix)")
+        if not re.fullmatch(r"\+[1-9]\d{6,14}", compact):
+            raise ValueError("Enter a valid international phone number with its country calling code (7–15 digits)")
+        phone = compact
+    if require_one and not email and not phone:
+        raise ValueError("Provide an email address or phone number for every trip member")
+    return email, phone
+
+
 async def _api_trips(request: Request) -> JSONResponse:
     if request.method == "GET":
-        return JSONResponse(list_trips())
+        return JSONResponse(list_trips(_request_user_id(request)))
     try:
         body = await request.json()
-        result = create_trip(body["name"], body["participants"], body.get("currency", "USD"))
+        participants = body["participants"]
+        user_id = _request_user_id(request)
+        if user_id:
+            with _database_connection() as connection:
+                user = connection.execute("SELECT display_name FROM users WHERE id=?", (user_id,)).fetchone()
+            owner_name = user["display_name"]
+            participants = [str(name).strip() for name in participants if str(name).strip().casefold() != owner_name.casefold()]
+            participants.insert(0, owner_name)
+        contacts = body.get("contacts")
+        prepared_contacts: list[tuple[str, str, str]] = []
+        if contacts is not None:
+            if not isinstance(contacts, list):
+                raise ValueError("Trip contacts must be a list")
+            participant_names = {str(name).strip().casefold(): str(name).strip() for name in participants if str(name).strip()}
+            contact_map: dict[str, tuple[str, str, str]] = {}
+            for contact in contacts:
+                if not isinstance(contact, dict):
+                    raise ValueError("Each member contact must be an object")
+                input_name = str(contact.get("participant_name", "")).strip()
+                participant = participant_names.get(input_name.casefold())
+                if not participant:
+                    raise ValueError(f"Contact does not match a trip member: {input_name or '(blank name)'}")
+                email, phone = _validated_contact(contact.get("email"), contact.get("phone"), require_one=True)
+                if participant.casefold() in contact_map:
+                    raise ValueError(f"Contact was entered more than once for {participant}")
+                contact_map[participant.casefold()] = (participant, email, phone)
+            missing = [name for key, name in participant_names.items() if key not in contact_map]
+            if missing:
+                raise ValueError("Add an email or mobile number for every member: " + ", ".join(missing))
+            prepared_contacts = list(contact_map.values())
+        result = create_trip(body["name"], participants, body.get("currency", "USD"), owner_user_id=user_id)
+        if prepared_contacts:
+            with _database_connection() as connection:
+                connection.executemany("INSERT INTO participant_contacts(trip_id,participant_name,email,phone,updated_at) VALUES(?,?,?,?,?)",
+                                       [(result["trip_id"], name, email, phone, _now()) for name, email, phone in prepared_contacts])
+        _record_audit(result["trip_id"], user_id, "created trip", details={"name": result["name"]})
         return JSONResponse(result, status_code=201)
     except (ValueError, KeyError, TypeError) as exc:
         return _api_error(exc)
@@ -627,12 +1706,39 @@ async def _api_expenses(request: Request) -> JSONResponse:
     trip_id = request.path_params["trip_id"]
     if request.method == "GET":
         try:
-            return JSONResponse(list_expenses(trip_id))
+            expenses = list_expenses(trip_id)
+            with _database_connection() as connection:
+                setting = connection.execute("SELECT approval_required,approval_since FROM trip_settings WHERE trip_id=?", (trip_id,)).fetchone()
+                for expense in expenses:
+                    approvals = connection.execute("SELECT u.display_name AS author,a.status,a.note FROM expense_approvals a JOIN users u ON u.id=a.user_id WHERE a.expense_id=?", (expense["expense_id"],)).fetchall()
+                    expense["approval_required"] = bool(setting["approval_required"]) if setting else False
+                    expense["approvals"] = [dict(row) for row in approvals]
+                    expense["pending_approvals"] = sum(row["status"] == "pending" for row in approvals)
+                    expense["flagged_approvals"] = sum(row["status"] == "flagged" for row in approvals)
+            return JSONResponse(expenses)
         except ValueError as exc:
             return _api_error(exc)
     try:
         body = await request.json()
+        request_id = str(body.pop("client_request_id", ""))[:100]
+        if request_id:
+            with _database_connection() as connection:
+                prior = connection.execute("SELECT expense_id FROM expense_request_keys WHERE request_id=? AND trip_id=?", (request_id, trip_id)).fetchone()
+            if prior:
+                existing = next((item for item in list_expenses(trip_id) if item["expense_id"] == prior["expense_id"]), None)
+                if existing:
+                    return JSONResponse(existing, status_code=200)
         result = add_expense(trip_id=trip_id, **body)
+        with _database_connection() as connection:
+            setting = connection.execute("SELECT approval_required FROM trip_settings WHERE trip_id=?", (trip_id,)).fetchone()
+            if setting and setting["approval_required"]:
+                connection.execute("UPDATE expense_approvals SET status='approved',updated_at=? WHERE expense_id=? AND user_id=?",
+                                   (_now(), result["expense_id"], _request_user_id(request)))
+        _record_audit(trip_id, _request_user_id(request), "added expense", result.get("expense_id"), {"description": result.get("description")})
+        _notify_trip(trip_id, _request_user_id(request), f"A new expense was added: {result.get('description')}.")
+        if request_id:
+            with _database_connection() as connection:
+                connection.execute("INSERT OR IGNORE INTO expense_request_keys(request_id,trip_id,expense_id,created_at) VALUES(?,?,?,?)", (request_id, trip_id, result["expense_id"], _now()))
         return JSONResponse(result, status_code=201)
     except (ValueError, KeyError, TypeError) as exc:
         return _api_error(exc)
@@ -643,13 +1749,61 @@ async def _api_expense(request: Request) -> JSONResponse:
     expense_id = request.path_params["expense_id"]
     if request.method == "DELETE":
         try:
-            return JSONResponse(delete_expense(trip_id, expense_id))
+            result = delete_expense(trip_id, expense_id)
+            _record_audit(trip_id, _request_user_id(request), "deleted expense", expense_id)
+            _notify_trip(trip_id, _request_user_id(request), "An expense was deleted.")
+            return JSONResponse(result)
         except ValueError as exc:
             return _api_error(exc)
     try:
         body = await request.json()
-        return JSONResponse(update_expense(trip_id, expense_id, **body))
+        result = update_expense(trip_id, expense_id, **body)
+        with _database_connection() as connection:
+            connection.execute("UPDATE expense_approvals SET status='approved',updated_at=? WHERE expense_id=? AND user_id=?",
+                               (_now(), expense_id, _request_user_id(request)))
+        _record_audit(trip_id, _request_user_id(request), "updated expense", expense_id, {"description": result.get("description")})
+        _notify_trip(trip_id, _request_user_id(request), f"An expense was updated: {result.get('description')}.")
+        return JSONResponse(result)
     except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_expense_approval(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+        status = str(body.get("status", "")).lower()
+        if status not in {"approved", "flagged"}:
+            raise ValueError("Choose approved or flagged")
+        trip_id, expense_id, user_id = request.path_params["trip_id"], request.path_params["expense_id"], _request_user_id(request)
+        with _database_connection() as connection:
+            membership = connection.execute("SELECT participant_name FROM trip_members WHERE trip_id=? AND user_id=?", (trip_id, user_id)).fetchone()
+            if not membership:
+                raise ValueError("You must join this trip to review expenses")
+            if not connection.execute("SELECT 1 FROM expenses WHERE id=? AND trip_id=?", (expense_id, trip_id)).fetchone():
+                raise ValueError("Expense was not found in this trip")
+            connection.execute("INSERT INTO expense_approvals(expense_id,user_id,status,note,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(expense_id,user_id) DO UPDATE SET status=excluded.status,note=excluded.note,updated_at=excluded.updated_at",
+                               (expense_id, user_id, status, str(body.get("note", ""))[:500], _now()))
+        _record_audit(trip_id, user_id, f"{status} expense", expense_id)
+        _notify_trip(trip_id, user_id, f"{membership['participant_name']} {status} an expense.")
+        return JSONResponse({"expense_id": expense_id, "status": status})
+    except (ValueError, KeyError, TypeError, *DatabaseIntegrityErrors) as exc:
+        return _api_error(exc)
+
+
+async def _api_trip_settings(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    if request.method == "GET":
+        with _database_connection() as connection:
+            setting = connection.execute("SELECT approval_required,approval_since FROM trip_settings WHERE trip_id=?", (trip_id,)).fetchone()
+        return JSONResponse({"approval_required": bool(setting["approval_required"]), "approval_since": setting["approval_since"]} if setting else {"approval_required": False, "approval_since": None})
+    try:
+        enabled = bool((await request.json()).get("approval_required"))
+        with _database_connection() as connection:
+            connection.execute("INSERT INTO trip_settings(trip_id,approval_required,approval_since) VALUES(?,?,?) ON CONFLICT(trip_id) DO UPDATE SET approval_required=excluded.approval_required,approval_since=excluded.approval_since",
+                               (trip_id, int(enabled), _now() if enabled else None))
+        _record_audit(trip_id, _request_user_id(request), "changed expense approval setting", details={"enabled": enabled})
+        return JSONResponse({"approval_required": enabled})
+    except (ValueError, TypeError) as exc:
         return _api_error(exc)
 
 
@@ -677,7 +1831,9 @@ async def _api_budget(request: Request) -> JSONResponse:
             return _api_error(exc)
     try:
         body = await request.json()
-        return JSONResponse(set_trip_budget(trip_id, body.get("amount"), body.get("category", "total")))
+        result = set_trip_budget(trip_id, body.get("amount"), body.get("category", "total"))
+        _record_audit(trip_id, _request_user_id(request), "updated budget", details={"category": body.get("category", "total")})
+        return JSONResponse(result)
     except (ValueError, KeyError, TypeError) as exc:
         return _api_error(exc)
 
@@ -691,7 +1847,10 @@ async def _api_settlements(request: Request) -> JSONResponse:
             return _api_error(exc)
     try:
         body = await request.json()
-        return JSONResponse(record_settlement(trip_id, **body), status_code=201)
+        result = record_settlement(trip_id, **body)
+        _record_audit(trip_id, _request_user_id(request), "recorded repayment", result.get("settlement_id"), {"amount": result.get("amount")})
+        _notify_trip(trip_id, _request_user_id(request), f"A repayment was recorded: {result.get('amount')}.")
+        return JSONResponse(result, status_code=201)
     except (ValueError, KeyError, TypeError) as exc:
         return _api_error(exc)
 
@@ -707,6 +1866,110 @@ async def _api_participants(request: Request) -> JSONResponse:
         return _api_error(exc)
 
 
+def _deliver_email(recipient: str, subject: str, body: str) -> None:
+    host = os.environ.get("EXPENSE_SPLITTER_SMTP_HOST", "")
+    sender = os.environ.get("EXPENSE_SPLITTER_EMAIL_FROM", "")
+    if not host or not sender:
+        raise RuntimeError("Email delivery is not configured (SMTP host and sender are required).")
+    from email.message import EmailMessage
+    message = EmailMessage()
+    message["From"], message["To"], message["Subject"] = sender, recipient, subject
+    message.set_content(body)
+    port = int(os.environ.get("EXPENSE_SPLITTER_SMTP_PORT", "587"))
+    with smtplib.SMTP(host, port, timeout=20) as client:
+        client.starttls()
+        user = os.environ.get("EXPENSE_SPLITTER_SMTP_USER", "")
+        password = os.environ.get("EXPENSE_SPLITTER_SMTP_PASSWORD", "")
+        if user:
+            client.login(user, password)
+        client.send_message(message)
+
+
+def _deliver_sms(recipient: str, body: str) -> None:
+    sid = os.environ.get("EXPENSE_SPLITTER_TWILIO_ACCOUNT_SID", "")
+    token = os.environ.get("EXPENSE_SPLITTER_TWILIO_AUTH_TOKEN", "")
+    sender = os.environ.get("EXPENSE_SPLITTER_TWILIO_FROM", "")
+    if not sid or not token or not sender:
+        raise RuntimeError("SMS delivery is not configured (Twilio SID, token, and sender are required).")
+    payload = urllib.parse.urlencode({"To": recipient, "From": sender, "Body": body}).encode()
+    request = urllib.request.Request(f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json", data=payload)
+    request.add_header("Authorization", "Basic " + base64.b64encode(f"{sid}:{token}".encode()).decode())
+    request.add_header("Content-Type", "application/x-www-form-urlencoded")
+    with urllib.request.urlopen(request, timeout=20) as response:
+        if response.status >= 300:
+            raise RuntimeError(f"SMS provider returned HTTP {response.status}.")
+
+
+async def _api_trip_contacts(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    try:
+        trip = _trip(_load(trip_id), trip_id)
+        if request.method == "PUT":
+            body = await request.json()
+            person = _participant(trip, str(body.get("participant_name", "")))
+            email, phone = _validated_contact(body.get("email"), body.get("phone"))
+            with _database_connection() as connection:
+                connection.execute("INSERT INTO participant_contacts(trip_id,participant_name,email,phone,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(trip_id,participant_name) DO UPDATE SET email=excluded.email,phone=excluded.phone,updated_at=excluded.updated_at",
+                                   (trip_id, person, email, phone, _now()))
+            _record_audit(trip_id, _request_user_id(request), "updated settlement contact", details={"participant": person})
+        with _database_connection() as connection:
+            rows = connection.execute("SELECT p.name,COALESCE(c.email,'') email,COALESCE(c.phone,'') phone FROM participants p LEFT JOIN participant_contacts c ON c.trip_id=p.trip_id AND c.participant_name=p.name WHERE p.trip_id=? ORDER BY p.position", (trip_id,)).fetchall()
+        return JSONResponse([dict(row) for row in rows])
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_final_settlement(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    try:
+        trip = _trip(_load(trip_id), trip_id)
+        with _database_connection() as connection:
+            contacts = connection.execute("SELECT p.name,COALESCE(c.email,'') email,COALESCE(c.phone,'') phone FROM participants p LEFT JOIN participant_contacts c ON c.trip_id=p.trip_id AND c.participant_name=p.name WHERE p.trip_id=? ORDER BY p.position", (trip_id,)).fetchall()
+        missing = [row["name"] for row in contacts if not row["email"] and not row["phone"]]
+        if missing:
+            raise ValueError("Add an email address or phone number for every member first: " + ", ".join(missing))
+        balances = get_balances(trip_id)
+        results = []
+        suggested = balances["settlements"]
+        for contact in contacts:
+            name = contact["name"]
+            transfers = [item for item in suggested if item["from"] == name or item["to"] == name]
+            transfer_text = "\n".join(f"{item['from']} pays {item['to']}: {item['amount']}" for item in transfers) or "Everyone is settled up."
+            personal = [f"{item['from']} pays you {item['amount']}" if item["to"] == name else f"You pay {item['to']} {item['amount']}" for item in transfers]
+            detail = "\n".join(personal) or "You have no amount to pay or receive."
+            message = f"Final settlement for {trip['name']}\n\nHi {name},\n\nYour settlement summary:\n{detail}\n\nAll suggested transfers ({trip['currency']}):\n{transfer_text}"
+            channels = []
+            errors = []
+            if contact["email"]:
+                try:
+                    _deliver_email(contact["email"], f"Final trip settlement: {trip['name']}", message)
+                    channels.append("email")
+                except Exception as exc:
+                    errors.append(f"email: {exc}")
+            if contact["phone"]:
+                try:
+                    _deliver_sms(contact["phone"], message)
+                    channels.append("sms")
+                except Exception as exc:
+                    errors.append(f"sms: {exc}")
+            results.append({"participant": name, "sent_via": channels, "errors": errors})
+        sent = sum(bool(item["sent_via"]) for item in results)
+        _record_audit(trip_id, _request_user_id(request), "sent final settlement summary", details={"members": len(results), "delivered": sent})
+        return JSONResponse({"members": results, "delivered": sent, "total": len(results), "complete": sent == len(results)})
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_delivery_status(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    trip = _trip(_load(trip_id), trip_id)
+    return JSONResponse({"trip_id": trip_id, "email_configured": bool(
+        os.environ.get("EXPENSE_SPLITTER_SMTP_HOST") and os.environ.get("EXPENSE_SPLITTER_EMAIL_FROM")),
+        "sms_configured": bool(os.environ.get("EXPENSE_SPLITTER_TWILIO_ACCOUNT_SID") and
+                                os.environ.get("EXPENSE_SPLITTER_TWILIO_AUTH_TOKEN") and
+                                os.environ.get("EXPENSE_SPLITTER_TWILIO_FROM"))})
+
+
 async def _api_export(request: Request) -> JSONResponse:
     try:
         return JSONResponse(export_trip_csv(request.path_params["trip_id"]))
@@ -717,16 +1980,42 @@ async def _api_export(request: Request) -> JSONResponse:
 def _web_routes() -> list[Any]:
     return [
         Route("/", _ui_index),
+        Route("/healthz", _healthz, methods=["GET"]),
+        Route("/api/admin/database-backup", _api_admin_backup, methods=["GET"]),
+        Route("/manifest.webmanifest", _ui_manifest),
+        Route("/sw.js", _ui_service_worker),
         Mount("/assets", app=StaticFiles(directory=_WEB_DIR), name="assets"),
+        Route("/api/auth/{operation:str}", _api_auth, methods=["GET", "POST"]),
+        Route("/api/invites/accept", _api_accept_invite, methods=["POST"]),
+        Route("/api/notifications", _api_notifications, methods=["GET"]),
+        Route("/api/notifications/{notification_id:str}", _api_notifications, methods=["PATCH"]),
+        Route("/api/claimable-trips", _api_claimable_trips, methods=["GET"]),
         Route("/api/trips", _api_trips, methods=["GET", "POST"]),
+        Route("/api/trips/restore", _api_restore_backup, methods=["POST"]),
+        Route("/api/trips/{trip_id:str}/invites", _api_invites, methods=["GET", "POST"]),
+        Route("/api/trips/{trip_id:str}/membership", _api_membership, methods=["GET"]),
+        Route("/api/trips/{trip_id:str}/claim", _api_claim_trip, methods=["POST"]),
+        Route("/api/trips/{trip_id:str}/comments", _api_comments, methods=["GET", "POST"]),
+        Route("/api/trips/{trip_id:str}/itinerary", _api_itinerary, methods=["GET", "POST"]),
+        Route("/api/trips/{trip_id:str}/itinerary/{item_id:str}", _api_itinerary, methods=["DELETE"]),
+        Route("/api/trips/{trip_id:str}/person-budgets", _api_person_budgets, methods=["GET", "PUT"]),
+        Route("/api/trips/{trip_id:str}/recurring", _api_recurring, methods=["GET", "POST"]),
+        Route("/api/trips/{trip_id:str}/recurring/{recurring_id:str}", _api_recurring, methods=["DELETE"]),
+        Route("/api/trips/{trip_id:str}/activity", _api_audit, methods=["GET"]),
+        Route("/api/trips/{trip_id:str}/backup", _api_backup, methods=["GET"]),
         Route("/api/trips/{trip_id:str}/expenses", _api_expenses, methods=["GET", "POST"]),
+        Route("/api/trips/{trip_id:str}/expenses/{expense_id:str}/approval", _api_expense_approval, methods=["POST"]),
         Route("/api/trips/{trip_id:str}/expenses/{expense_id:str}", _api_expense, methods=["PATCH", "DELETE"]),
+        Route("/api/trips/{trip_id:str}/settings", _api_trip_settings, methods=["GET", "PUT"]),
         Route("/api/trips/{trip_id:str}/expenses/{expense_id:str}/receipt", _api_receipt, methods=["GET"]),
         Route("/api/trips/{trip_id:str}/balances", _api_balances, methods=["GET"]),
         Route("/api/trips/{trip_id:str}/budget", _api_budget, methods=["GET", "PUT"]),
         Route("/api/trips/{trip_id:str}/settlements", _api_settlements, methods=["GET", "POST"]),
         Route("/api/trips/{trip_id:str}/participants", _api_participants, methods=["POST"]),
         Route("/api/trips/{trip_id:str}/participants/{name:str}", _api_participants, methods=["DELETE"]),
+        Route("/api/trips/{trip_id:str}/contacts", _api_trip_contacts, methods=["GET", "PUT"]),
+        Route("/api/trips/{trip_id:str}/final-settlement", _api_final_settlement, methods=["POST"]),
+        Route("/api/trips/{trip_id:str}/delivery-status", _api_delivery_status, methods=["GET"]),
         Route("/api/trips/{trip_id:str}/export.csv", _api_export, methods=["GET"]),
     ]
 
@@ -744,11 +2033,18 @@ def main() -> None:
     import uvicorn
 
     host = os.environ.get("EXPENSE_SPLITTER_HOST", "127.0.0.1")
-    port = int(os.environ.get("EXPENSE_SPLITTER_PORT", "8000"))
-    app = server.streamable_http_app(host=host, stateless_http=True,
-                                     max_request_body_size=8 * 1024 * 1024,
-                                     custom_starlette_routes=_web_routes())
+    port = int(os.environ.get("PORT") or os.environ.get("EXPENSE_SPLITTER_PORT", "8000"))
+    mcp_app = server.streamable_http_app(host=host, stateless_http=True,
+                                         max_request_body_size=8 * 1024 * 1024)
+
+    @asynccontextmanager
+    async def lifespan(app: Starlette):
+        async with mcp_app.router.lifespan_context(mcp_app):
+            yield
+
+    app = Starlette(routes=_web_routes() + [Mount("/", app=mcp_app)], lifespan=lifespan)
     app.add_middleware(_BearerAuthMiddleware, token=token)
+    app.add_middleware(_SecurityHeadersMiddleware)
     uvicorn.run(app, host=host, port=port)
 
 
