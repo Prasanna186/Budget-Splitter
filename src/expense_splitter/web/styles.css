@@ -90,6 +90,18 @@ body[data-theme] .help-icon{background:var(--white);color:var(--green)}
 body[data-theme] .help-card{background:var(--green-soft);border:1px solid var(--line);color:var(--ink)}
 body[data-theme] .help-card strong,
 body[data-theme] .profile-link strong{color:var(--ink)}
+
+/* Keep member settlement actions compact and aligned with each member card. */
+.member-summary-header{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:12px;padding-bottom:9px;border-bottom:1px solid var(--line)}
+.member-summary-header .currency-share-person{font-size:12px}
+.member-summary-send,.settlement-send-all{min-height:34px;padding:7px 11px;font-size:10px;line-height:1.2;box-shadow:none}
+.member-summary-send span{font-size:12px;line-height:1}
+.member-summary-send:disabled{opacity:.5;cursor:not-allowed;transform:none;filter:none}
+.currency-share-actions .button{min-height:32px;padding:7px 10px;font-size:10px}
+.currency-share-note,.currency-share-row .contact-form{grid-column:1/-1}
+.currency-share-row .contact-form{grid-template-columns:repeat(2,minmax(0,1fr)) auto}
+@media(max-width:1050px){.member-summary-header{grid-column:1/-1}.currency-share-note,.currency-share-row .contact-form{grid-column:1/-1}}
+@media(max-width:540px){.member-summary-header{align-items:stretch;flex-direction:column}.member-summary-send{width:100%}.currency-share-actions .button{min-height:36px}.currency-share-row .contact-form{grid-template-columns:1fr}.currency-share-row .contact-form .button{width:100%}}
 body[data-theme] .help-card p,
 body[data-theme] .profile-link small,
 body[data-theme] .profile-arrow,

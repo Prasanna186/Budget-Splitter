@@ -1924,11 +1924,19 @@ async def _api_trip_contacts(request: Request) -> JSONResponse:
 async def _api_final_settlement(request: Request) -> JSONResponse:
     trip_id = request.path_params["trip_id"]
     try:
+        body = await request.json()
+        requested_member = str(body.get("participant_name") or "").strip()
         trip = _trip(_load(trip_id), trip_id)
         with _database_connection() as connection:
             contacts = connection.execute("SELECT p.name,COALESCE(c.email,'') email,COALESCE(c.phone,'') phone FROM participants p LEFT JOIN participant_contacts c ON c.trip_id=p.trip_id AND c.participant_name=p.name WHERE p.trip_id=? ORDER BY p.position", (trip_id,)).fetchall()
+        if requested_member:
+            contacts = [contact for contact in contacts if contact["name"].casefold() == requested_member.casefold()]
+            if not contacts:
+                raise ValueError("That person is not a member of this trip.")
         missing = [row["name"] for row in contacts if not row["email"] and not row["phone"]]
         if missing:
+            if requested_member:
+                raise ValueError(f"Add an email address or phone number for {missing[0]} first.")
             raise ValueError("Add an email address or phone number for every member first: " + ", ".join(missing))
         balances = get_balances(trip_id)
         results = []
@@ -1956,7 +1964,7 @@ async def _api_final_settlement(request: Request) -> JSONResponse:
                     errors.append(f"sms: {exc}")
             results.append({"participant": name, "sent_via": channels, "errors": errors})
         sent = sum(bool(item["sent_via"]) for item in results)
-        _record_audit(trip_id, _request_user_id(request), "sent final settlement summary", details={"members": len(results), "delivered": sent})
+        _record_audit(trip_id, _request_user_id(request), "sent final settlement summary", details={"members": len(results), "delivered": sent, "participant": requested_member or None})
         return JSONResponse({"members": results, "delivered": sent, "total": len(results), "complete": sent == len(results)})
     except (ValueError, KeyError, TypeError) as exc:
         return _api_error(exc)

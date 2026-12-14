@@ -500,17 +500,19 @@
     const creditors = Object.entries(balances).filter(([, value]) => amountValue(value) > 0).map(([name]) => name);
     const suggested = state.balances?.settlements || [];
     const contactsByName = Object.fromEntries(state.contacts.map(contact => [contact.name, contact]));
+    const canSendSummary = state.tripRole?.role === "owner";
     const friendRows = state.trip.participants.map(person => {
       const currency = localStorage.getItem(currencyPreferenceKey(person)) || state.trip.currency;
       const contact = contactsByName[person] || {};
-      return `<div class="currency-share-row" data-share-person="${escapeHtml(person)}"><div class="currency-share-person"><span class="mini-avatar">${escapeHtml(person.slice(0, 1).toUpperCase())}</span><strong>${escapeHtml(person)}</strong></div><label>Receives in<select data-share-currency>${currencySelectOptions(currency)}</select></label><label>Rate · 1 ${escapeHtml(state.trip.currency)} =<input data-share-rate type="number" min="0.00000001" step="any" value="1" aria-label="Exchange rate for ${escapeHtml(person)}"></label><span class="currency-share-value" data-share-value>—</span><div class="currency-share-actions"><button class="button button-secondary" data-fetch-rate>Get rate</button><button class="button button-primary" data-copy-share>Copy summary</button></div><small class="currency-share-note" data-share-note>Choose a currency and get a reference rate. You can edit it manually.</small><form class="contact-form" data-contact-person="${escapeHtml(person)}"><label>Email<input type="email" name="email" maxlength="254" value="${escapeHtml(contact.email || "")}" placeholder="friend@example.com"></label><label>Mobile · international format<input type="tel" name="phone" value="${escapeHtml(contact.phone || "")}" placeholder="+<country code><number>" autocomplete="tel"></label><button class="button button-secondary">Save contact</button></form></div>`;
+      const hasContact = Boolean(contact.email || contact.phone);
+      return `<div class="currency-share-row" data-share-person="${escapeHtml(person)}"><div class="member-summary-header"><div class="currency-share-person"><span class="mini-avatar">${escapeHtml(person.slice(0, 1).toUpperCase())}</span><strong>${escapeHtml(person)}</strong></div>${canSendSummary ? `<button type="button" class="button button-primary member-summary-send" data-send-member="${escapeHtml(person)}" aria-label="Send trip settlement summary to ${escapeHtml(person)}" ${hasContact ? "" : "disabled title=\"Save an email or phone number first\""}><span aria-hidden="true">✉</span> Send summary</button>` : ""}</div><label>Receives in<select data-share-currency>${currencySelectOptions(currency)}</select></label><label>Rate · 1 ${escapeHtml(state.trip.currency)} =<input data-share-rate type="number" min="0.00000001" step="any" value="1" aria-label="Exchange rate for ${escapeHtml(person)}"></label><span class="currency-share-value" data-share-value>—</span><div class="currency-share-actions"><button class="button button-secondary" data-fetch-rate>Get rate</button><button class="button button-primary" data-copy-share>Copy summary</button></div><small class="currency-share-note" data-share-note>Choose a currency and get a reference rate. You can edit it manually.</small><form class="contact-form" data-contact-person="${escapeHtml(person)}"><label>Email<input type="email" name="email" maxlength="254" value="${escapeHtml(contact.email || "")}" placeholder="friend@example.com"></label><label>Mobile · international format<input type="tel" name="phone" value="${escapeHtml(contact.phone || "")}" placeholder="+<country code><number>" autocomplete="tel"></label><button class="button button-secondary">Save contact</button></form></div>`;
     }).join("");
     $("#tab-settlements").innerHTML = `<article class="panel-card"><div class="panel-title-row"><div><h3>Record a repayment</h3><span class="subtle-label">Payments are reflected in everyone's updated balance</span></div></div>
       ${debtors.length && creditors.length ? `<form class="settlement-form" id="settlement-form"><label>Paid by<select name="paid_by">${debtors.map(name => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label>Paid to<select name="paid_to">${creditors.map(name => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label>Amount (${escapeHtml(state.trip.currency)})<input name="amount" required type="number" min="0.01" step="0.01" placeholder="0.00"></label><button class="button button-primary">Record payment</button></form>` : `<div class="empty-inline">No payments are due right now.</div>`}
       <div class="panel-title-row" style="margin-top:14px"><h3>Suggested transfers</h3><span class="subtle-label">${suggested.length} remaining</span></div>
       <div class="settlement-list">${suggested.length ? suggested.map(item => `<div class="settlement-row"><div class="mini-avatar">${escapeHtml(item.from.slice(0, 1))}</div><div class="settlement-main"><strong>${escapeHtml(item.from)} pays ${escapeHtml(item.to)}</strong><span>Based on current shared expenses</span></div><span class="settlement-chip">${escapeHtml(item.amount)}</span></div>`).join("") : `<div class="empty-inline">All settled up.</div>`}</div>
       <div class="currency-share-panel"><div class="panel-title-row"><div><h3>Send each friend their total</h3><span class="subtle-label">Convert the trip summary into each person's currency</span></div></div><p class="currency-share-intro">Pick a currency for every friend, fetch an indicative exchange rate, then copy their personal summary. Rates can be adjusted to match the amount charged by your bank.</p><div class="currency-share-list">${friendRows}</div><small class="fx-disclaimer">Reference rates only. Confirm the final amount with your payment provider.</small></div>
-      <div class="currency-share-panel"><div class="panel-title-row"><div><h3>Final trip settlement</h3><span class="subtle-label">Add an email or mobile number for every member, then notify the whole group</span></div>${state.tripRole?.role === "owner" ? `<button class="button button-primary" id="send-final-settlement">Send final summary to all</button>` : ""}</div><p class="currency-share-intro">Each member receives their personal amount to pay or receive plus the full suggested transfer list.</p><div class="delivery-readiness"><span>Email: <strong>${state.deliveryStatus.email_configured ? "Configured" : "Needs SMTP setup"}</strong></span><span>SMS: <strong>${state.deliveryStatus.sms_configured ? "Configured" : "Needs Twilio setup"}</strong></span></div></div>
+      <div class="currency-share-panel"><div class="panel-title-row"><div><h3>Final trip settlement</h3><span class="subtle-label">Send a personal summary to one member or notify the whole group</span></div>${canSendSummary ? `<button class="button button-primary settlement-send-all" id="send-final-settlement">Send to all</button>` : ""}</div><p class="currency-share-intro">Each member receives their personal amount to pay or receive plus the full suggested transfer list.</p><div class="delivery-readiness"><span>Email: <strong>${state.deliveryStatus.email_configured ? "Configured" : "Needs SMTP setup"}</strong></span><span>SMS: <strong>${state.deliveryStatus.sms_configured ? "Configured" : "Needs Twilio setup"}</strong></span></div></div>
       <div class="panel-title-row" style="margin-top:24px"><h3>Payment history</h3></div><div class="settlement-list">${state.settlements.length ? state.settlements.map(payment => `<div class="settlement-row"><div class="mini-avatar">✓</div><div class="settlement-main"><strong>${escapeHtml(payment.paid_by)} paid ${escapeHtml(payment.paid_to)}</strong><span>${escapeHtml(payment.note || "Repayment")} · ${escapeHtml(formatDate(payment.created_at?.slice(0, 10)))}</span></div><span class="settlement-chip">${escapeHtml(payment.amount)}</span></div>`).join("") : `<div class="empty-inline">Recorded repayments will appear here.</div>`}</div></article>`;
     const form = $("#settlement-form");
     if (form) form.addEventListener("submit", submitSettlement);
@@ -523,18 +525,29 @@
         renderSettlements(); showToast("Settlement contact saved.");
       } catch (error) { showToast(error.message); }
     }));
-    const sendFinal = $("#send-final-settlement");
-    if (sendFinal) sendFinal.addEventListener("click", async () => {
-      if (!confirm("Send the final settlement summary to all trip members now?")) return;
-      sendFinal.disabled = true;
+    const sendSummary = async (button, participantName = "") => {
+      const targetLabel = participantName || "all trip members";
+      if (!confirm(`Send the final settlement summary to ${targetLabel}${participantName ? "" : " now"}?`)) return;
+      const originalMarkup = button.innerHTML;
+      button.disabled = true;
+      button.textContent = "Sending…";
       try {
-        const result = await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/final-settlement`, { method: "POST", body: "{}" });
+        const result = await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/final-settlement`, { method: "POST", body: JSON.stringify(participantName ? { participant_name: participantName } : {}) });
         const failed = result.members.filter(member => !member.sent_via.length);
-        showToast(failed.length ? `Delivered to ${result.delivered} of ${result.total}; check provider setup or contact details.` : `Final settlement sent to all ${result.total} members.`);
-        if (failed.length) alert(failed.map(member => `${member.participant}: ${member.errors.join("; ")}`).join("\n"));
+        if (participantName) {
+          const member = result.members[0];
+          if (member?.sent_via.length) showToast(`Settlement summary sent to ${participantName} via ${member.sent_via.join(" and ")}.`);
+          else { showToast(`Could not send ${participantName}'s summary.`, true); if (member?.errors.length) alert(member.errors.join("\n")); }
+        } else {
+          showToast(failed.length ? `Delivered to ${result.delivered} of ${result.total}; check provider setup or contact details.` : `Final settlement sent to all ${result.total} members.`);
+          if (failed.length) alert(failed.map(member => `${member.participant}: ${member.errors.join("; ")}`).join("\n"));
+        }
       } catch (error) { showToast(error.message); }
-      finally { sendFinal.disabled = false; }
-    });
+      finally { button.disabled = false; button.innerHTML = originalMarkup; }
+    };
+    const sendFinal = $("#send-final-settlement");
+    if (sendFinal) sendFinal.addEventListener("click", () => sendSummary(sendFinal));
+    $$('[data-send-member]', $("#tab-settlements")).forEach(button => button.addEventListener("click", () => sendSummary(button, button.dataset.sendMember)));
     $$('[data-share-person]', $("#tab-settlements")).forEach(row => {
       const person = row.dataset.sharePerson;
       const select = $("[data-share-currency]", row);
