@@ -113,6 +113,14 @@ To migrate an existing SQLite database, first download a database backup from th
 
 Each participant's MCP client connects to the same `https://your-host.example/mcp` endpoint using the bearer token. Do not run independent local copies if you want their changes to appear in one shared dataset.
 
+### Use Neon PostgreSQL
+
+The app uses PostgreSQL through `EXPENSE_SPLITTER_DATABASE_URL`, so a Neon project can be used without changing the app schema. Create a Neon project, copy its PostgreSQL connection string, and set it as a secret in the backend host's environment. Keep the connection string private; do not commit it to GitHub or put it in browser code. The app creates its tables on first startup.
+
+The current local SQLite database is a separate file and is not uploaded to GitHub or Neon automatically. To move existing trips, first create and keep a local SQLite backup, set `EXPENSE_SPLITTER_DATABASE_URL` to the Neon connection string in the environment used by the migration command, then run `uv run budget-splitter-migrate-sqlite path/to/backup.sqlite3`. The Neon database must be empty; the importer refuses to overwrite data. Verify the copied table counts and open several trips in the app before relying on the hosted copy. Keep the SQLite backup unchanged until that check is complete.
+
+Neon's Free plan currently includes 1 GB of PostgreSQL storage and scales compute to zero after inactivity. It has a six-hour restore history and one manual snapshot; scheduled snapshots are not available on Free. Keep independent off-site backups using the database backup endpoint and a protected backup destination. Review [Neon's current plan limits](https://neon.com/docs/introduction/plans) before launch because free-plan limits can change.
+
 ## MCP tools
 
 | Tool | Purpose |
