@@ -163,7 +163,9 @@ class _PostgresConnection:
         return _PostgresCursor(self.connection.execute(self._sql(sql), params))
 
     def executemany(self, sql: str, params: Any) -> _PostgresCursor:
-        return _PostgresCursor(self.connection.executemany(self._sql(sql), params))
+        cursor = self.connection.cursor()
+        cursor.executemany(self._sql(sql), params)
+        return _PostgresCursor(cursor)
 
     def executescript(self, script: str) -> None:
         script = script.replace("COLLATE NOCASE", "")
