@@ -30,6 +30,18 @@ The template does not create a database or move data. Use a separate Neon branch
 
 The GitHub Actions workflow runs daily at 02:23 UTC when enabled. It uses a direct PostgreSQL connection, checks the archive with `pg_restore --list`, encrypts it with GnuPG and uploads only the encrypted archive as a 14-day artifact. Review GitHub Actions usage and artifact storage limits for your plan.
 
+The workflow also restores each dump into a disposable PostgreSQL container and checks the core tables before publishing. Keep a recovery copy of the passphrase in your password manager. Losing it makes the archives unreadable.
+
+For the existing `budget_splitter_backup` read-only Neon role, run the setup script locally after installing and signing into GitHub CLI. It prompts for the direct Neon owner URL and a new backup passphrase without echoing them, generates the role password, and places the restricted connection and passphrase in GitHub Actions secrets. It enables the schedule and requests the first backup. Never paste either connection URL or the passphrase into chat or commit them.
+
+```powershell
+winget install --id GitHub.cli
+gh auth login
+.\.venv\Scripts\python.exe scripts/configure_hosted_backups.py
+```
+
+In Neon, choose Connect and turn off connection pooling to obtain the owner URL. Confirm the target hostname shown by the script. After setup, check GitHub Actions for a successful **Encrypted database backup** run. The script refuses to rotate the role while backups are already enabled.
+
 1. In repository Actions secrets, add `BACKUP_DATABASE_URL` with the direct Neon TLS connection string and `BACKUP_PASSPHRASE` with a long, unique passphrase. Store a recovery copy of the passphrase separately in a password manager.
 2. Set the repository Actions variable `ENABLE_DATABASE_BACKUPS` to `true`. The workflow must be on the repository default branch for the schedule to run. Use Actions to run it manually first and inspect the result.
 3. Download an encrypted artifact and decrypt it with `gpg --output database.dump --decrypt database.dump.gpg`. Restore with a compatible `pg_restore` into a new, empty, disposable database. Never point a trial restore at production.
