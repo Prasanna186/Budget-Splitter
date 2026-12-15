@@ -295,6 +295,8 @@
       const links = [];
       const github = safeAboutUrl(info.github_url || "");
       if (github) links.push(`<a href="${escapeHtml(github)}" target="_blank" rel="noopener noreferrer"><span aria-hidden="true">↗</span> GitHub · ${escapeHtml(new URL(github).pathname.split("/").filter(Boolean).pop() || "Profile")}</a>`);
+      const linkedin = safeAboutUrl(info.linkedin_url || "");
+      if (linkedin) links.push(`<a href="${escapeHtml(linkedin)}" target="_blank" rel="noopener noreferrer"><span class="linkedin-mark" aria-hidden="true">in</span> LinkedIn</a>`);
       const email = String(info.contact_email || "").trim();
       if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) links.push(`<a href="mailto:${encodeURIComponent(email)}"><span aria-hidden="true">✉</span> ${escapeHtml(email)}</a>`);
       $("#about-links").innerHTML = links.join("");

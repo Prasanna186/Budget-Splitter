@@ -1981,25 +1981,30 @@ async def _api_delivery_status(request: Request) -> JSONResponse:
 
 
 async def _api_about(request: Request) -> JSONResponse:
+    try:
+        profile = json.loads((_WEB_DIR / "founder-profile.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        profile = {}
+    if not isinstance(profile, dict):
+        profile = {}
+
+    def founder_setting(key: str, field: str) -> str:
+        return str(os.environ.get(f"EXPENSE_SPLITTER_FOUNDER_{key}", profile.get(field, "")) or "").strip()
+
     photo = next((name for name in ("founder-photo.jpg", "founder-photo.jpeg", "founder-photo.png", "founder-photo.webp")
                   if (_WEB_DIR / name).is_file()), "")
     return JSONResponse({
         "app_name": "Budget Splitter",
         "tagline": "Good trips, clear tabs.",
         "description": "A calmer way to plan trips, track shared costs, and settle up together.",
-        "founder_name": os.environ.get("EXPENSE_SPLITTER_FOUNDER_NAME", "").strip(),
-        "founder_title": os.environ.get("EXPENSE_SPLITTER_FOUNDER_TITLE", "").strip(),
+        "founder_name": founder_setting("NAME", "name"),
+        "founder_title": founder_setting("TITLE", "title"),
         "founder_bio": os.environ.get("EXPENSE_SPLITTER_FOUNDER_BIO", "").strip(),
         "founder_photo_url": f"/assets/{photo}" if photo else "",
-        "founder_story": [
-            "I built Budget Splitter to make group trips easier to manage.",
-            "When one friend pays for everyone, it is easy to lose track of who owes what.",
-            "I wanted a simple place to record expenses during the trip.",
-            "Budget Splitter helps friends share costs and understand their balances.",
-            "My goal is to make settling up clear for everyone when the trip ends.",
-        ],
-        "github_url": os.environ.get("EXPENSE_SPLITTER_FOUNDER_GITHUB", "").strip(),
-        "contact_email": os.environ.get("EXPENSE_SPLITTER_FOUNDER_EMAIL", "").strip(),
+        "founder_story": profile.get("story", []) if isinstance(profile.get("story"), list) else [],
+        "github_url": founder_setting("GITHUB", "github"),
+        "linkedin_url": founder_setting("LINKEDIN", "linkedin"),
+        "contact_email": founder_setting("EMAIL", "email"),
     })
 
 

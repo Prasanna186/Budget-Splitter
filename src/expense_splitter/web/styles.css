@@ -182,3 +182,4 @@ body[data-theme] .recent-trips .search-box:focus-within{border-color:var(--shell
 .founder-story li{padding-left:2px;margin:3px 0}
 .founder-story li::marker{color:var(--green)}
 .about-links a{overflow-wrap:anywhere;max-width:100%}
+.linkedin-mark{display:inline-grid;place-items:center;width:15px;height:15px;border-radius:3px;background:var(--green);color:var(--white);font:700 11px Arial,sans-serif}

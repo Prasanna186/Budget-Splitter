@@ -77,7 +77,7 @@ The UI also offers receipt OCR on demand (loads Tesseract.js from jsDelivr; the 
 
 The signed-in interface includes an **About Budget Splitter** panel from the sidebar and Profile. Founder details are optional public information served by the app; set `EXPENSE_SPLITTER_FOUNDER_NAME`, `EXPENSE_SPLITTER_FOUNDER_TITLE`, `EXPENSE_SPLITTER_FOUNDER_BIO`, `EXPENSE_SPLITTER_FOUNDER_EMAIL`, and `EXPENSE_SPLITTER_FOUNDER_GITHUB` in the server environment. Leave fields blank to hide them. Do not put SMTP passwords, database URLs, or other secrets in these public profile fields.
 
-The panel includes the founder's story when a founder name is configured. To display a photo, place one image named `founder-photo.jpg`, `founder-photo.jpeg`, `founder-photo.png`, or `founder-photo.webp` in `src/expense_splitter/web/`. Images in this directory are publicly served with the app. If no photo is present, the founder's initial is shown.
+Public founder details and the five lines of the story are editable in `src/expense_splitter/web/founder-profile.json`. Server environment settings override the corresponding profile fields, including `EXPENSE_SPLITTER_FOUNDER_LINKEDIN`. To display a photo, place one image named `founder-photo.jpg`, `founder-photo.jpeg`, `founder-photo.png`, or `founder-photo.webp` in `src/expense_splitter/web/`. Images in this directory are publicly served with the app. If no photo is present, the founder's initial is shown.
 
 Use **Print / PDF** to open the browser print dialog and choose Save as PDF. Restore creates a separate trip, leaving the source data in place. Backups may contain receipt images and trip details; store them carefully.
 

@@ -1,0 +1,14 @@
+{
+  "name": "Prasanna",
+  "title": "Founder & Developer",
+  "email": "prasannasri.official@gmail.com",
+  "github": "https://github.com/Prasanna186",
+  "linkedin": "https://www.linkedin.com/in/gnana-prasanna-kundurthi-b7285b268",
+  "story": [
+    "I wanted to solve a problem that comes up when friends travel together.",
+    "One person might pay for a meal while someone else covers a cab or hotel.",
+    "By the end of the trip, working out everyone's share can get confusing.",
+    "I built Budget Splitter to record those payments and split them across the group.",
+    "It shows who owes whom so friends can settle up after the trip."
+  ]
+}
