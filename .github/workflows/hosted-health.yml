@@ -1,0 +1,33 @@
+name: Hosted health check
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check application and database health
+        run: |
+          python - <<'PY'
+          import json, time, urllib.request
+          url = "https://budget-splitter-u92s.onrender.com/healthz"
+          for attempt in range(3):
+              try:
+                  with urllib.request.urlopen(url, timeout=90) as response:
+                      result = json.load(response)
+                  if result.get("status") != "ok" or result.get("database") != "ok":
+                      raise RuntimeError("Health check reported an unhealthy service")
+                  print("Application and database are healthy.")
+                  break
+              except Exception:
+                  if attempt == 2:
+                      raise RuntimeError("Hosted health check failed after three attempts") from None
+                  time.sleep(10)
+          PY

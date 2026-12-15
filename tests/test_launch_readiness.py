@@ -1,0 +1,172 @@
+"""Launch checks using a disposable SQLite database and a mock mail provider."""
+import json
+import os
+import re
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlsplit
+
+from starlette.applications import Starlette
+from expense_splitter import server as appcode
+
+
+class LaunchChecks(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        database_url = ""
+        test_postgres = os.environ.get("TEST_POSTGRES_URL", "")
+        if test_postgres:
+            # This must point to a disposable test database, never production.
+            import psycopg
+            from psycopg import sql
+            from psycopg.conninfo import make_conninfo
+            schema = "launch_test_" + uuid.uuid4().hex
+            with psycopg.connect(test_postgres, autocommit=True) as connection:
+                connection.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+
+            def remove_schema():
+                with psycopg.connect(test_postgres, autocommit=True) as connection:
+                    connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+            self.addCleanup(remove_schema)
+            database_url = make_conninfo(test_postgres, options="-c search_path=" + schema)
+        for context in (
+            patch.dict(os.environ, {
+                "EXPENSE_SPLITTER_REQUIRE_EMAIL_VERIFICATION": "1",
+                "EXPENSE_SPLITTER_EMAIL_FROM": "Budget Splitter <sender@example.com>",
+                "EXPENSE_SPLITTER_BREVO_API_KEY": "mock",
+                "EXPENSE_SPLITTER_PUBLIC_URL": "https://example.com",
+            }, clear=True),
+            patch.object(appcode, "DATABASE_URL", database_url),
+            patch.object(appcode, "DATABASE_FILE", Path(self.temp.name) / "test.sqlite3"),
+            patch.object(appcode, "_db_initialized", False),
+            patch.object(appcode, "_auth_attempts", {}),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+        self.messages = []
+        mail = patch.object(appcode, "_deliver_email", side_effect=lambda *args: self.messages.append(args))
+        mail.start()
+        self.addCleanup(mail.stop)
+        self.app = Starlette(routes=appcode._web_routes())
+        self.app.add_middleware(appcode._BearerAuthMiddleware, token="test-admin-token")
+
+    async def request(self, method, path, body=None, token=None):
+        data = json.dumps(body or {}).encode()
+        headers = [(b"host", b"example.com"), (b"content-type", b"application/json")]
+        if token:
+            headers.append((b"authorization", ("Bearer " + token).encode()))
+        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                 "method": method, "scheme": "https", "path": path, "raw_path": path.encode(),
+                 "query_string": b"", "headers": headers, "client": ("127.0.0.1", 1234),
+                 "server": ("example.com", 443)}
+        sent = False
+        messages = []
+
+        async def receive():
+            nonlocal sent
+            if sent:
+                return {"type": "http.disconnect"}
+            sent = True
+            return {"type": "http.request", "body": data, "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        await self.app(scope, receive, send)
+        status = next(m["status"] for m in messages if m["type"] == "http.response.start")
+        payload = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+        return status, json.loads(payload) if payload else {}
+
+    def mail_token(self, purpose):
+        return re.search(r"token=([A-Za-z0-9_-]+)", self.messages[-1][2]).group(1)
+
+    async def account(self, name):
+        email = name.lower() + "@example.com"
+        password = "strong-test-password"
+        status, body = await self.request("POST", "/api/auth/register",
+                                          {"display_name": name, "email": email, "password": password})
+        self.assertEqual(status, 202, body)
+        self.assertTrue(body["verification_required"])
+        token = self.mail_token("verify")
+        status, body = await self.request("POST", "/api/auth/verify", {"token": token, "password": password})
+        self.assertEqual(status, 200, body)
+        status, body = await self.request("POST", "/api/auth/login", {"email": email, "password": password})
+        self.assertEqual(status, 200, body)
+        return body["token"]
+
+    async def test_account_recovery_and_deletion(self):
+        session = await self.account("Owner")
+        status, _ = await self.request("POST", "/api/auth/forgot", {"email": "owner@example.com"})
+        self.assertEqual(status, 200)
+        token = self.mail_token("reset")
+        status, _ = await self.request("POST", "/api/auth/reset", {"token": token, "password": "new-strong-password"})
+        self.assertEqual(status, 200)
+        status, _ = await self.request("POST", "/api/auth/reset", {"token": token, "password": "new-strong-password"})
+        self.assertEqual(status, 400)
+        status, _ = await self.request("GET", "/api/trips", token=session)
+        self.assertEqual(status, 401)
+        status, body = await self.request("POST", "/api/auth/login", {"email": "owner@example.com", "password": "new-strong-password"})
+        self.assertEqual(status, 200)
+        status, _ = await self.request("POST", "/api/account/delete",
+                                       {"password": "new-strong-password", "confirmation": "DELETE MY ACCOUNT"}, body["token"])
+        self.assertEqual(status, 200)
+        status, _ = await self.request("GET", "/api/trips", token=body["token"])
+        self.assertEqual(status, 401)
+
+    async def test_roles_expenses_and_settlement(self):
+        owner, editor, viewer, outsider = [await self.account(n) for n in ("Owner", "Editor", "Viewer", "Outsider")]
+        status, body = await self.request("POST", "/api/trips",
+                                           {"name": "Test trip", "participants": ["Owner", "Editor", "Viewer"], "currency": "USD"}, owner)
+        self.assertEqual(status, 201, body)
+        base = "/api/trips/" + body["trip_id"]
+        for name, role, session in (("Editor", "editor", editor), ("Viewer", "viewer", viewer)):
+            status, invite = await self.request("POST", base + "/invites",
+                                                 {"participant_name": name, "role": role, "email": name.lower() + "@example.com"}, owner)
+            self.assertEqual(status, 201, invite)
+            token = urlsplit(invite["invite_url"]).fragment.removeprefix("invite=")
+            status, body = await self.request("POST", "/api/invites/accept", {"token": token}, session)
+            self.assertEqual(status, 200, body)
+        expense = {"description": "Lunch", "amount": "10.00", "paid_by": "Owner",
+                   "client_request_id": "unique-test-expense"}
+        self.assertEqual((await self.request("GET", base + "/expenses", token=outsider))[0], 403)
+        self.assertEqual((await self.request("GET", base + "/expenses", token=viewer))[0], 200)
+        self.assertEqual((await self.request("POST", base + "/expenses", expense, viewer))[0], 403)
+        self.assertEqual((await self.request("GET", base + "/contacts", token=editor))[0], 403)
+        self.assertEqual((await self.request("POST", base + "/invites", {}, editor))[0], 403)
+        status, first = await self.request("POST", base + "/expenses", expense, editor)
+        self.assertEqual(status, 201, first)
+        status, retry = await self.request("POST", base + "/expenses", expense, editor)
+        self.assertEqual(status, 200, retry)
+        self.assertEqual(first["expense_id"], retry["expense_id"])
+        status, balances = await self.request("GET", base + "/balances", token=owner)
+        self.assertEqual(status, 200, balances)
+        self.assertEqual(balances["balances"], {"Owner": "USD 6.66", "Editor": "USD -3.33", "Viewer": "USD -3.33"})
+        status, _ = await self.request("POST", base + "/settlements",
+                                       {"paid_by": "Editor", "paid_to": "Owner", "amount": "3.33"}, editor)
+        self.assertIn(status, (200, 201))
+        self.assertEqual((await self.request("POST", base + "/settlements",
+                                              {"paid_by": "Editor", "paid_to": "Owner", "amount": "3.34"}, editor))[0], 400)
+
+    async def test_stale_write_and_currency_rounding(self):
+        trip = appcode.create_trip("Rounding", ["A", "B", "C"], "USD")["trip_id"]
+        first = appcode._load(trip)
+        stale = appcode._load(trip)
+        first["trips"][trip]["name"] = "Updated"
+        appcode._save(first)
+        stale["trips"][trip]["name"] = "Stale"
+        with self.assertRaisesRegex(ValueError, "changed elsewhere"):
+            appcode._save(stale)
+        appcode.add_expense(trip, "Foreign", "10.01", "A", currency="EUR", exchange_rate_to_trip="1.123")
+        loaded = appcode._load(trip)["trips"][trip]
+        expense = loaded["expenses"][0]
+        self.assertEqual(sum(expense["trip_shares_minor"].values()), expense["trip_amount_minor"])
+        self.assertEqual(sum(appcode._calculate_balances(loaded).values()), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

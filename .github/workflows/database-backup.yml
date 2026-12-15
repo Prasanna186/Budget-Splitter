@@ -24,11 +24,28 @@ jobs:
           : "${DATABASE_URL:?Missing BACKUP_DATABASE_URL}"
           : "${BACKUP_PASSPHRASE:?Missing BACKUP_PASSPHRASE}"
           workdir="$(mktemp -d)"
-          trap 'rm -rf "$workdir"' EXIT
+          restore_container="budget-restore-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker rm -f "$restore_container" >/dev/null 2>&1 || true; rm -rf "$workdir"' EXIT
           mkdir -p "$RUNNER_TEMP/encrypted-backups"
           docker run --rm --env DATABASE_URL postgres:18 sh -c \
             'pg_dump --format=custom --no-owner --no-acl --dbname="$DATABASE_URL"' > "$workdir/database.dump"
           docker run --rm -i postgres:18 pg_restore --list < "$workdir/database.dump" > /dev/null
+          # Restore into an isolated, disposable container before publishing the archive.
+          restore_password="$(openssl rand -hex 24)"
+          docker run -d --name "$restore_container" -e POSTGRES_PASSWORD="$restore_password" \
+            -e POSTGRES_DB=restore_check postgres:18 > /dev/null
+          for attempt in $(seq 1 30); do
+            if docker exec "$restore_container" pg_isready -U postgres -d restore_check >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec -i "$restore_container" pg_restore --exit-on-error --no-owner --no-acl \
+            -U postgres -d restore_check < "$workdir/database.dump"
+          docker exec "$restore_container" psql -v ON_ERROR_STOP=1 -U postgres -d restore_check \
+            -c 'SELECT count(*) FROM users' -c 'SELECT count(*) FROM trips' \
+            -c 'SELECT count(*) FROM expenses' > /dev/null
+          echo "Disposable PostgreSQL restore succeeded."
           printf '%s' "$BACKUP_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
             --passphrase-fd 0 --symmetric --cipher-algo AES256 --s2k-digest-algo SHA512 \
             --output "$RUNNER_TEMP/encrypted-backups/database.dump.gpg" "$workdir/database.dump"
