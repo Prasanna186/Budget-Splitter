@@ -16,6 +16,14 @@ Render Free blocks outbound SMTP ports 25, 465 and 587. The app therefore suppor
 6. Verify authentication throttling behind the hosting proxy. The Render template uses Cloudflare's `CF-Connecting-IP` header. Trust proxy headers only when the service is reachable through the expected ingress. The current in-memory limiter resets on restart and supports one instance.
 7. Check the hosted app on mobile and desktop, including sign-in, invitations, offline sync and settlement delivery. Obtain consent before sending real notifications.
 
+## Monitoring
+
+The hosted health workflow runs every six hours and checks both `/healthz` and `/statusz`. The latter reports degradation after five server errors in twelve hours. Error records contain only a random request ID, broad feature area, status and timestamp. They are retained for up to seven days under normal scheduled checks.
+
+Enable **Actions** email notifications in [GitHub notification settings](https://github.com/settings/notifications), and select **Only notify for failed workflows**. Scheduled workflow notifications go to the workflow creator or the user who last changed its schedule. Check these settings for the intended operator. GitHub scheduling can be delayed, and the health check provides a coarse signal.
+
+Offline expenses are scoped to the signed-in account. Older unassigned entries require explicit recovery from the dashboard. Device-level offline/reconnect behavior should also be checked on an actual phone before launch.
+
 ## Pilot deployment
 
 1. In Render, create a Blueprint from the GitHub repository and select the branch containing this configuration. Review the free plan and configuration before creating resources.
