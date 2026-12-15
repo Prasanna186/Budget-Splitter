@@ -8,7 +8,7 @@
   <title>Budget Splitter</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/assets/app-icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/assets/styles.css?v=22">
+  <link rel="stylesheet" href="/assets/styles.css?v=23">
 </head>
 <body>
   <main id="auth-page" class="auth-page hidden" aria-labelledby="auth-title">
@@ -26,13 +26,16 @@
       <div class="auth-form-heading"><div class="eyebrow" id="auth-kicker"><span class="eyebrow-star">✳</span> WELCOME BACK</div><h2 id="auth-title">Sign in to your trips</h2><p id="auth-subtitle">Pick up where your group left off.</p></div>
       <form id="auth-form" class="auth-form" novalidate>
         <label id="auth-name-wrap" class="hidden">Your name<span class="auth-input-wrap"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c.6-3.5 3.1-5.5 7-5.5s6.4 2 7 5.5"/></svg><input id="auth-name" name="name" autocomplete="name" placeholder="How should we call you?"></span></label>
+        <label id="auth-code-wrap" class="hidden">Registration access code <small>if required</small><span class="auth-input-wrap"><input id="auth-code" name="registration_code" type="password" autocomplete="off" placeholder="Enter the code from your organizer"></span></label>
         <label>Email address<span class="auth-input-wrap"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2.5"/><path d="m4.5 7 7.5 6 7.5-6"/></svg><input id="auth-email" name="email" type="email" autocomplete="email" placeholder="you@example.com" required></span></label>
         <label>Password<span class="auth-input-wrap"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4.5" y="10" width="15" height="11" rx="2.5"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg><input id="auth-password" name="password" type="password" autocomplete="current-password" minlength="10" placeholder="At least 10 characters" required><button type="button" class="password-toggle" id="password-toggle" aria-label="Show password"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.3-6 9.5-6 9.5 6 9.5 6-3.3 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.5"/></svg></button></span></label>
+        <button type="button" class="auth-link" id="auth-forgot">Forgot password?</button>
         <div class="auth-error" id="auth-error" role="alert" aria-live="polite"></div>
+        <div id="auth-status" role="status" aria-live="polite"></div>
         <button class="button button-primary auth-submit" id="auth-submit" type="submit">Sign in <span>→</span></button>
       </form>
       <p class="auth-switch" id="auth-switch-copy">New to Budget Splitter? <button type="button" id="auth-switch">Create an account</button></p>
-      <div class="auth-security"><span>⌑</span> Your account keeps your trip workspaces together.</div>
+      <div class="auth-security"><span>⌑</span> Your account keeps your trip workspaces together. <a href="/assets/privacy.html" target="_blank" rel="noopener">Privacy notice</a></div>
     </div></section>
   </main>
   <div class="app-shell">
@@ -75,7 +78,7 @@
 
       <section id="trip-view" class="page-view hidden">
         <button class="back-link" id="back-to-trips">← All trips</button>
-        <div class="trip-title-row"><div class="trip-heading"><div class="trip-emoji" id="trip-emoji">✈</div><div><div class="trip-kicker">TRIP WORKSPACE</div><h1 id="trip-name-heading">Trip</h1><p class="page-subtitle" id="trip-meta"></p></div></div><div class="trip-actions"><button class="button button-secondary" id="invite-friend-button">Invite friend</button><button class="button button-secondary" id="add-person-button">＋ Add person</button><button class="button button-secondary" id="export-button">↓ Export CSV</button><button class="button button-secondary" id="backup-button">Backup</button><button class="button button-secondary" id="restore-button">Restore copy</button><input id="restore-file" type="file" accept="application/json,.json" hidden><button class="button button-secondary" id="print-button">Print / PDF</button><button class="button button-primary" id="add-expense-button">＋ Add expense</button></div></div>
+<div class="trip-title-row"><div class="trip-heading"><div class="trip-emoji" id="trip-emoji">✈</div><div><div class="trip-kicker">TRIP WORKSPACE</div><h1 id="trip-name-heading">Trip</h1><p class="page-subtitle" id="trip-meta"></p></div></div><div class="trip-actions"><button class="button button-secondary hidden" id="transfer-ownership-button">Transfer ownership</button><button class="button button-secondary" id="invite-friend-button">Invite friend</button><button class="button button-secondary" id="add-person-button">＋ Add person</button><button class="button button-secondary" id="export-button">↓ Export CSV</button><button class="button button-secondary" id="backup-button">Backup</button><button class="button button-secondary" id="restore-button">Restore copy</button><input id="restore-file" type="file" accept="application/json,.json" hidden><button class="button button-secondary" id="print-button">Print / PDF</button><button class="button button-primary" id="add-expense-button">＋ Add expense</button></div></div>
         <div class="tab-bar" role="tablist"><button class="tab active" data-tab="overview">Overview</button><button class="tab" data-tab="expenses">Expenses <span class="tab-count" id="expense-count">0</span></button><button class="tab" data-tab="budget">Budget</button><button class="tab" data-tab="settlements">Settlements</button><button class="tab" data-tab="plans">Plans</button><button class="tab" data-tab="activity">Activity</button></div>
         <div id="tab-overview" class="tab-panel"></div>
         <div id="tab-expenses" class="tab-panel hidden"></div>
@@ -92,7 +95,7 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <dialog class="modal" id="profile-dialog"><div class="modal-card profile-card"><button class="modal-close" id="profile-close" aria-label="Close profile">×</button><div class="profile-heading"><div class="profile-avatar-large" id="profile-avatar-large">P</div><div><div class="eyebrow">YOUR ACCOUNT</div><h2 id="profile-name">Profile</h2><p id="profile-email" class="modal-copy"></p></div></div><div class="profile-info-row"><span>Account status</span><strong id="profile-status">Signed in</strong></div><button class="profile-about-card" type="button" id="profile-about-button"><span class="profile-about-icon" aria-hidden="true">✈</span><span><strong>About Budget Splitter</strong><small>Meet the maker and the idea behind the app</small></span><span class="profile-about-arrow" aria-hidden="true">↗</span></button><section class="theme-preferences" aria-labelledby="theme-preferences-title"><div class="theme-heading"><div><h3 id="theme-preferences-title">Your travel mood</h3><p>Choose the colors that feel like your kind of trip.</p></div><span class="theme-heading-icon" aria-hidden="true">✳</span></div><div class="theme-options" role="group" aria-label="Choose an app theme"><button type="button" class="theme-option" data-theme-choice="postcard" aria-pressed="true"><span class="theme-swatch theme-swatch-postcard"></span><span class="theme-option-copy"><strong>Postcard Journal</strong><small>Paper · sage · terracotta</small></span><span class="theme-check" aria-hidden="true">✓</span></button><button type="button" class="theme-option" data-theme-choice="coastal" aria-pressed="false"><span class="theme-swatch theme-swatch-coastal"></span><span class="theme-option-copy"><strong>Coastal Escape</strong><small>Sea glass · sky · coral</small></span><span class="theme-check" aria-hidden="true">✓</span></button><button type="button" class="theme-option" data-theme-choice="lavender" aria-pressed="false"><span class="theme-swatch theme-swatch-lavender"></span><span class="theme-option-copy"><strong>Lavender Skies</strong><small>Lilac · plum · blush</small></span><span class="theme-check" aria-hidden="true">✓</span></button><button type="button" class="theme-option" data-theme-choice="midnight" aria-pressed="false"><span class="theme-swatch theme-swatch-midnight"></span><span class="theme-option-copy"><strong>Midnight Flight</strong><small>Night sky · moonlight · amber</small></span><span class="theme-check" aria-hidden="true">✓</span></button></div></section><button class="button button-secondary button-wide" id="sign-out-button">Sign out</button></div></dialog>
+<dialog class="modal" id="profile-dialog"><div class="modal-card profile-card"><button class="modal-close" id="profile-close" aria-label="Close profile">×</button><div class="profile-heading"><div class="profile-avatar-large" id="profile-avatar-large">P</div><div><div class="eyebrow">YOUR ACCOUNT</div><h2 id="profile-name">Profile</h2><p id="profile-email" class="modal-copy"></p></div></div><div class="profile-info-row"><span>Account status</span><strong id="profile-status">Signed in</strong></div><button class="profile-about-card" type="button" id="profile-about-button"><span class="profile-about-icon" aria-hidden="true">✈</span><span><strong>About Budget Splitter</strong><small>Meet the maker and the idea behind the app</small></span><span class="profile-about-arrow" aria-hidden="true">↗</span></button><section class="theme-preferences" aria-labelledby="theme-preferences-title"><div class="theme-heading"><div><h3 id="theme-preferences-title">Your travel mood</h3><p>Choose the colors that feel like your kind of trip.</p></div><span class="theme-heading-icon" aria-hidden="true">✳</span></div><div class="theme-options" role="group" aria-label="Choose an app theme"><button type="button" class="theme-option" data-theme-choice="postcard" aria-pressed="true"><span class="theme-swatch theme-swatch-postcard"></span><span class="theme-option-copy"><strong>Postcard Journal</strong><small>Paper · sage · terracotta</small></span><span class="theme-check" aria-hidden="true">✓</span></button><button type="button" class="theme-option" data-theme-choice="coastal" aria-pressed="false"><span class="theme-swatch theme-swatch-coastal"></span><span class="theme-option-copy"><strong>Coastal Escape</strong><small>Sea glass · sky · coral</small></span><span class="theme-check" aria-hidden="true">✓</span></button><button type="button" class="theme-option" data-theme-choice="lavender" aria-pressed="false"><span class="theme-swatch theme-swatch-lavender"></span><span class="theme-option-copy"><strong>Lavender Skies</strong><small>Lilac · plum · blush</small></span><span class="theme-check" aria-hidden="true">✓</span></button><button type="button" class="theme-option" data-theme-choice="midnight" aria-pressed="false"><span class="theme-swatch theme-swatch-midnight"></span><span class="theme-option-copy"><strong>Midnight Flight</strong><small>Night sky · moonlight · amber</small></span><span class="theme-check" aria-hidden="true">✓</span></button></div></section><a class="text-button" href="/assets/privacy.html" target="_blank" rel="noopener">Privacy notice</a><button class="button button-secondary button-wide" type="button" id="delete-account-button">Delete account</button><button class="button button-secondary button-wide" id="sign-out-button">Sign out</button></div></dialog>
   <dialog class="modal" id="about-dialog" aria-labelledby="about-app-name">
     <div class="modal-card about-card">
       <button class="modal-close" id="about-close" type="button" aria-label="Close About Budget Splitter" title="Close">×</button>
@@ -156,6 +159,30 @@
     <div class="modal-card receipt-card"><button class="modal-close" id="receipt-close" aria-label="Close">×</button><div class="eyebrow">RECEIPT</div><h2 id="receipt-caption">Expense receipt</h2><img id="receipt-image" alt="Expense receipt image"></div>
   </dialog>
 
-  <script src="/assets/app.js?v=20261215-founder-portrait" defer></script>
+  <dialog class="modal" id="transfer-ownership-dialog">
+    <form class="modal-card" id="transfer-ownership-form">
+      <button type="button" class="modal-close" id="transfer-ownership-close" aria-label="Close">×</button>
+      <div class="eyebrow">TRIP SETTINGS</div><h2>Transfer ownership</h2>
+      <p class="modal-copy">The selected member becomes the trip owner. You become an editor and lose owner-only access.</p>
+      <label>New owner<select name="user_id" required></select></label>
+      <label>Your password<input name="password" type="password" autocomplete="current-password" required></label>
+      <label>Type TRANSFER OWNERSHIP<input name="confirmation" autocomplete="off" required></label>
+      <div class="modal-error" id="transfer-ownership-error" role="alert"></div>
+      <button class="button button-primary button-wide" type="submit">Transfer ownership</button>
+    </form>
+  </dialog>
+  <dialog class="modal" id="delete-account-dialog">
+    <form class="modal-card" id="delete-account-form">
+      <button type="button" class="modal-close" id="delete-account-close" aria-label="Close">×</button>
+      <div class="eyebrow">ACCOUNT SETTINGS</div><h2>Delete your account</h2>
+      <p class="modal-copy">This permanently deletes your account and removes your access to shared trips. Shared expense records remain for other members. Trips you own can only be deleted in full, including other members’ records. Unsynced expenses on this device will also be removed.</p>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <label>Type DELETE MY ACCOUNT<input name="confirmation" autocomplete="off" required></label>
+      <label class="delete-owned-label"><input name="delete_owned_trips" type="checkbox"> Also permanently delete every trip I own</label>
+      <div class="modal-error" id="delete-account-error" role="alert"></div>
+      <button class="button button-primary button-wide" type="submit">Permanently delete account</button>
+    </form>
+  </dialog>
+  <script src="/assets/app.js?v=20261215-account-security" defer></script>
 </body>
 </html>

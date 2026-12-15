@@ -2,6 +2,8 @@
 
 An MCP server and browser app for tracking shared trip expenses. It supports local stdio use or a shared Streamable HTTP endpoint for friends connecting to the same hosted instance.
 
+See [Deployment readiness](DEPLOYMENT.md) for the Neon and Render pilot setup and remaining launch work.
+
 ## Features
 
 - Create trips with participants and a reporting currency.
@@ -165,4 +167,4 @@ Trip and expense currencies are selected from a currency list. In the Settlement
 
 ### Final settlement notifications
 
-In the Settlements tab, the trip owner can save an email address and/or international-format phone number for each member, then send a personalized final settlement summary to everyone. Phone numbers may use `+` or the international dialing prefix `00`, followed by the country calling code and number; common spaces, parentheses, periods, and hyphens are accepted and normalized before saving. Email uses SMTP; SMS uses Twilio. Configure the app server with `EXPENSE_SPLITTER_SMTP_HOST`, `EXPENSE_SPLITTER_SMTP_PORT` (default `587`), `EXPENSE_SPLITTER_SMTP_USER`, `EXPENSE_SPLITTER_SMTP_PASSWORD`, and `EXPENSE_SPLITTER_EMAIL_FROM` for email. For SMS, set `EXPENSE_SPLITTER_TWILIO_ACCOUNT_SID`, `EXPENSE_SPLITTER_TWILIO_AUTH_TOKEN`, and `EXPENSE_SPLITTER_TWILIO_FROM`. Keep credentials in the deployment environment, never in browser code. The send action reports per-member delivery status; each member needs at least one contact, and the configured provider must support the destination. The notification shares trip settlement amounts and should only be sent to addresses/numbers supplied by the group.
+In the Settlements tab, the trip owner can save an email address and/or international-format phone number for each member, then send a personalized final settlement summary to everyone. Phone numbers may use `+` or the international dialing prefix `00`, followed by the country calling code and number; common spaces, parentheses, periods, and hyphens are accepted and normalized before saving. Email uses SMTP or the optional Brevo HTTPS API. For Brevo, set `EXPENSE_SPLITTER_BREVO_API_KEY` and `EXPENSE_SPLITTER_EMAIL_FROM`. For SMTP, set `EXPENSE_SPLITTER_SMTP_HOST`, `EXPENSE_SPLITTER_SMTP_PORT` (default `587`), `EXPENSE_SPLITTER_SMTP_USER`, `EXPENSE_SPLITTER_SMTP_PASSWORD`, and `EXPENSE_SPLITTER_EMAIL_FROM`. For SMS, set `EXPENSE_SPLITTER_TWILIO_ACCOUNT_SID`, `EXPENSE_SPLITTER_TWILIO_AUTH_TOKEN`, and `EXPENSE_SPLITTER_TWILIO_FROM`. Keep credentials in the deployment environment, never in browser code. The send action reports per-member delivery status; each member needs at least one contact, and the configured provider must support the destination. The notification shares trip settlement amounts and should only be sent to addresses/numbers supplied by the group.

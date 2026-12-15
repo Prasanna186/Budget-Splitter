@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: budget-splitter
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: EXPENSE_SPLITTER_TRANSPORT
+        value: streamable-http
+      - key: EXPENSE_SPLITTER_HOST
+        value: 0.0.0.0
+      - key: EXPENSE_SPLITTER_REQUIRE_POSTGRES
+        value: "1"
+      - key: EXPENSE_SPLITTER_REQUIRE_EMAIL_VERIFICATION
+        value: "1"
+      - key: EXPENSE_SPLITTER_DATABASE_URL
+        sync: false
+      - key: EXPENSE_SPLITTER_TOKEN
+        generateValue: true
+      - key: EXPENSE_SPLITTER_REGISTRATION_CODE
+        generateValue: true
+      - key: EXPENSE_SPLITTER_TRUST_PROXY_HEADERS
+        value: "1"
+      - key: EXPENSE_SPLITTER_CLIENT_IP_HEADER
+        value: cf-connecting-ip
+      - key: EXPENSE_SPLITTER_BREVO_API_KEY
+        sync: false
+      - key: EXPENSE_SPLITTER_EMAIL_FROM
+        sync: false

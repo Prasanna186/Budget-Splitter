@@ -232,3 +232,9 @@ body[data-theme] .profile-about-icon,body[data-theme] .profile-about-arrow{color
   .founder-card{gap:11px;padding:10px}
   .founder-avatar{width:100px;height:125px;flex-basis:100px}
 }
+
+.auth-form .auth-link{align-self:flex-end;background:none;border:0;padding:2px 0;color:var(--green);font:inherit;font-size:13px;font-weight:700;cursor:pointer}
+.auth-form .auth-link:hover,.auth-link:focus-visible{text-decoration:underline}
+#auth-status:not(:empty){color:var(--green);font-size:13px;line-height:1.5;padding:8px 0}
+.modal-card .delete-owned-label{display:flex;align-items:center;gap:9px}
+.modal-card .delete-owned-label input{width:auto;accent-color:var(--green)}

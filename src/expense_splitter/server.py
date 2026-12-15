@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 import copy
 import csv
 import io
 import hmac
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -66,6 +68,7 @@ _MIGRATION_TABLES = (
     "settlements", "auth_sessions", "trip_members", "trip_invites", "trip_comments",
     "notifications", "audit_log", "itinerary_items", "person_budgets", "recurring_expenses",
     "expense_approvals", "trip_settings", "expense_request_keys", "participant_contacts",
+    "account_email_verifications", "account_action_tokens",
 )
 
 
@@ -211,8 +214,13 @@ def _write_trip(connection: sqlite3.Connection, trip: dict[str, Any]) -> None:
            budget_total_minor=excluded.budget_total_minor,created_at=excluded.created_at""",
         (trip["id"], trip["name"], trip["currency"], budget.get("total_minor"), trip.get("created_at", _now())),
     )
-    for table in ("participants", "expenses", "settlements", "category_budgets"):
+    for table in ("participants", "settlements", "category_budgets"):
         connection.execute(f"DELETE FROM {table} WHERE trip_id = ?", (trip["id"],))
+    retained_expense_ids = {expense["id"] for expense in trip["expenses"]}
+    existing_expenses = connection.execute("SELECT id FROM expenses WHERE trip_id=?", (trip["id"],)).fetchall()
+    for row in existing_expenses:
+        if row["id"] not in retained_expense_ids:
+            connection.execute("DELETE FROM expenses WHERE id=? AND trip_id=?", (row["id"], trip["id"]))
     connection.executemany(
         "INSERT INTO participants(trip_id,name,position) VALUES(?,?,?)",
         [(trip["id"], name, index) for index, name in enumerate(trip["participants"])],
@@ -226,13 +234,20 @@ def _write_trip(connection: sqlite3.Connection, trip: dict[str, Any]) -> None:
         connection.execute(
             """INSERT INTO expenses(id,trip_id,position,description,amount_minor,currency,
                trip_amount_minor,exchange_rate_to_trip,paid_by,category,spent_on,receipt_mime_type,
-               receipt_data_base64,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               receipt_data_base64,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET position=excluded.position,description=excluded.description,
+               amount_minor=excluded.amount_minor,currency=excluded.currency,
+               trip_amount_minor=excluded.trip_amount_minor,exchange_rate_to_trip=excluded.exchange_rate_to_trip,
+               paid_by=excluded.paid_by,category=excluded.category,spent_on=excluded.spent_on,
+               receipt_mime_type=excluded.receipt_mime_type,receipt_data_base64=excluded.receipt_data_base64,
+               created_at=excluded.created_at,updated_at=excluded.updated_at""",
             (expense["id"], trip["id"], index, expense["description"], expense["amount_minor"],
              expense["currency"], expense["trip_amount_minor"], expense["exchange_rate_to_trip"],
              expense["paid_by"], expense.get("category", "other"), expense.get("spent_on"),
              receipt.get("mime_type") if receipt else None, receipt.get("data_base64") if receipt else None,
              expense.get("created_at", _now()), expense.get("updated_at", _now())),
         )
+        connection.execute("DELETE FROM expense_shares WHERE expense_id=?", (expense["id"],))
         connection.executemany(
             "INSERT INTO expense_shares(expense_id,participant_name,amount_minor,trip_amount_minor) VALUES(?,?,?,?)",
             [(expense["id"], person, value, expense.get("trip_shares_minor", {}).get(person, value))
@@ -292,6 +307,13 @@ def _initialize_database() -> None:
             CREATE TABLE IF NOT EXISTS auth_sessions (
                 token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 expires_at TEXT NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS account_email_verifications (
+                user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, verified_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS account_action_tokens (
+                token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                purpose TEXT NOT NULL CHECK(purpose IN ('verify','reset')), expires_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS trip_members (
                 trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
@@ -464,7 +486,13 @@ def _load(trip_id: str | None = None) -> dict[str, Any]:
     return {"trips": trips, "_baseline_trips": copy.deepcopy(trips)}
 
 
-def _save(data: dict[str, Any]) -> None:
+class _DuplicateExpense(ValueError):
+    def __init__(self, expense_id: str) -> None:
+        super().__init__("This expense request was already recorded.")
+        self.expense_id = expense_id
+
+
+def _save(data: dict[str, Any], new_expense: tuple[str, str, str | None] | None = None) -> None:
     _initialize_database()
     baseline = data.pop("_baseline_trips", {})
     current = data["trips"]
@@ -474,10 +502,35 @@ def _save(data: dict[str, Any]) -> None:
         return
     with _database_connection() as connection:
         connection.execute("BEGIN IMMEDIATE")
+        # Serialize writers for each existing trip across server processes.
+        # Reject stale snapshots before replacing any child records.
+        for trip_id in sorted(removed | {trip["id"] for trip in changed if trip["id"] in baseline}):
+            if DATABASE_URL:
+                connection.execute("SELECT id FROM trips WHERE id=? FOR UPDATE", (trip_id,)).fetchone()
+            if new_expense and new_expense[0] == trip_id and new_expense[2]:
+                prior = connection.execute("SELECT trip_id,expense_id FROM expense_request_keys WHERE request_id=?",
+                                           (new_expense[2],)).fetchone()
+                if prior:
+                    if prior["trip_id"] != trip_id:
+                        raise ValueError("This request identifier is already in use.")
+                    raise _DuplicateExpense(prior["expense_id"])
+            latest = _load(trip_id)["trips"].get(trip_id)
+            if latest != baseline.get(trip_id):
+                raise ValueError("This trip changed elsewhere. Refresh and try again.")
         for trip_id in removed:
             connection.execute("DELETE FROM trips WHERE id = ?", (trip_id,))
         for trip in changed:
             _write_trip(connection, trip)
+        if new_expense:
+            trip_id, expense_id, request_id = new_expense
+            setting = connection.execute("SELECT approval_required FROM trip_settings WHERE trip_id=?", (trip_id,)).fetchone()
+            if setting and setting["approval_required"]:
+                members = connection.execute("SELECT user_id FROM trip_members WHERE trip_id=?", (trip_id,)).fetchall()
+                connection.executemany("INSERT OR IGNORE INTO expense_approvals(expense_id,user_id,status,note,updated_at) VALUES(?,?,?,?,?)",
+                                       [(expense_id, row["user_id"], "pending", "", _now()) for row in members])
+            if request_id:
+                connection.execute("INSERT INTO expense_request_keys(request_id,trip_id,expense_id,created_at) VALUES(?,?,?,?)",
+                                   (request_id, trip_id, expense_id, _now()))
 
 
 def _trip(data: dict[str, Any], trip_id: str) -> dict[str, Any]:
@@ -529,7 +582,9 @@ def _amount_to_minor_units(amount: str | int | float) -> int:
 
 
 def _money(minor_units: int, currency: str) -> str:
-    return f"{currency} {minor_units // 100}.{minor_units % 100:02d}"
+    sign = "-" if minor_units < 0 else ""
+    magnitude = abs(minor_units)
+    return f"{currency} {sign}{magnitude // 100}.{magnitude % 100:02d}"
 
 
 def _split_shares(trip: dict[str, Any], amount_minor: int, split_among: list[str] | None,
@@ -602,14 +657,13 @@ def _build_expense(trip: dict[str, Any], description: str, amount: str | int | f
     if expense_currency == trip["currency"]:
         trip_shares_minor = shares_minor.copy()
     else:
-        # Convert each participant's share and distribute rounding residue deterministically.
-        trip_shares_minor = {
-            person: int((Decimal(value) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-            for person, value in shares_minor.items()
-        }
+        # Allocate the rounded total using the largest fractional remainders.
+        exact_shares = {person: Decimal(value) * rate for person, value in shares_minor.items()}
+        trip_shares_minor = {person: int(value) for person, value in exact_shares.items()}
         residue = converted_minor - sum(trip_shares_minor.values())
-        first_person = next(iter(trip_shares_minor))
-        trip_shares_minor[first_person] += residue
+        ranked = sorted(exact_shares, key=lambda person: exact_shares[person] - trip_shares_minor[person], reverse=True)
+        for person in ranked[:residue]:
+            trip_shares_minor[person] += 1
 
     timestamp = _now()
     return {"id": str(uuid.uuid4()), "description": description.strip(),
@@ -731,10 +785,13 @@ def add_expense(trip_id: str, description: str, amount: str | int | float, paid_
                 shares: dict[str, str | int | float] | None = None,
                 currency: str | None = None, exchange_rate_to_trip: str | int | float | None = None,
                 receipt_base64: str | None = None, receipt_mime_type: str | None = None,
-                category: str = "other", spent_on: str | None = None) -> dict[str, Any]:
+                category: str = "other", spent_on: str | None = None,
+                client_request_id: str | None = None) -> dict[str, Any]:
     """Add an expense with equal or custom shares, optional foreign currency, and optional base64 receipt image."""
     if not description.strip():
         raise ValueError("Expense description cannot be empty")
+    if client_request_id is not None and not 1 <= len(client_request_id) <= 100:
+        raise ValueError("Invalid expense request identifier.")
     receipt = _receipt_fields(receipt_base64, receipt_mime_type)
     with _lock:
         data = _load(trip_id)
@@ -742,13 +799,7 @@ def add_expense(trip_id: str, description: str, amount: str | int | float, paid_
         expense = _build_expense(trip, description, amount, paid_by, split_among, shares,
                                  currency, exchange_rate_to_trip, receipt, category, spent_on)
         trip["expenses"].append(expense)
-        _save(data)
-        with _database_connection() as connection:
-            setting = connection.execute("SELECT approval_required FROM trip_settings WHERE trip_id=?", (trip_id,)).fetchone()
-            if setting and setting["approval_required"]:
-                members = connection.execute("SELECT user_id FROM trip_members WHERE trip_id=?", (trip_id,)).fetchall()
-                connection.executemany("INSERT OR IGNORE INTO expense_approvals(expense_id,user_id,status,note,updated_at) VALUES(?,?,?,?,?)",
-                                       [(expense["id"], row["user_id"], "pending", "", _now()) for row in members])
+        _save(data, (trip_id, expense["id"], client_request_id))
     return _expense_view(expense, trip)
 
 
@@ -1031,6 +1082,84 @@ def _password_matches(password: str, encoded: str) -> bool:
         return False
 
 
+def _verification_required() -> bool:
+    return os.environ.get("EXPENSE_SPLITTER_REQUIRE_EMAIL_VERIFICATION") == "1"
+
+
+def _email_delivery_configured() -> bool:
+    return bool(os.environ.get("EXPENSE_SPLITTER_EMAIL_FROM") and (
+        os.environ.get("EXPENSE_SPLITTER_BREVO_API_KEY") or os.environ.get("EXPENSE_SPLITTER_SMTP_HOST")))
+
+
+async def _account_json(request: Request) -> dict[str, Any]:
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > 16 * 1024:
+            raise ValueError("Account request is too large.")
+    body = json.loads(data)
+    if not isinstance(body, dict):
+        raise ValueError("Invalid account request.")
+    return body
+
+
+def _account_public_url(request: Request) -> str:
+    return (os.environ.get("EXPENSE_SPLITTER_PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+            or str(request.base_url)).rstrip("/")
+
+
+def _send_account_action(request: Request, user_id: str, email: str, purpose: str) -> None:
+    token = secrets.token_urlsafe(40)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    expires = datetime.now(timezone.utc) + (timedelta(hours=24) if purpose == "verify" else timedelta(minutes=30))
+    with _database_connection() as connection:
+        connection.execute("DELETE FROM account_action_tokens WHERE user_id=? AND purpose=?", (user_id, purpose))
+        connection.execute("INSERT INTO account_action_tokens(token_hash,user_id,purpose,expires_at) VALUES(?,?,?,?)",
+                           (digest, user_id, purpose, expires.isoformat(timespec="seconds")))
+    link = f"{_account_public_url(request)}/#account-action={purpose}&token={token}"
+    subject = "Verify your Budget Splitter email" if purpose == "verify" else "Reset your Budget Splitter password"
+    try:
+        _deliver_email(email, subject, f"{subject}\n\nOpen this link to continue:\n{link}\n\nIf you did not request this, you can ignore this email.")
+    except Exception:
+        with _database_connection() as connection:
+            connection.execute("DELETE FROM account_action_tokens WHERE token_hash=?", (digest,))
+        raise
+
+
+def _send_reset_safely(request: Request, user_id: str, email: str) -> None:
+    try:
+        _send_account_action(request, user_id, email, "reset")
+    except Exception:
+        logging.getLogger("uvicorn.error").error("Password reset email delivery failed.")
+
+
+def _consume_account_action(token: str, purpose: str, password: str = "") -> None:
+    if not token or len(token) > 200:
+        raise ValueError("This link is invalid or expired.")
+    if purpose == "reset" and not 10 <= len(password) <= 1024:
+        raise ValueError("Use a password between 10 and 1024 characters.")
+    if purpose == "verify" and not 1 <= len(password) <= 1024:
+        raise ValueError("Enter the password you used to create your account.")
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with _database_connection() as connection:
+        row = connection.execute(
+            "DELETE FROM account_action_tokens WHERE token_hash=? AND purpose=? AND expires_at>? RETURNING user_id",
+            (digest, purpose, _now())).fetchone()
+        if not row:
+            raise ValueError("This link is invalid or expired.")
+        user_id = row["user_id"]
+        if purpose == "verify":
+            user = connection.execute("SELECT password_hash FROM users WHERE id=?", (user_id,)).fetchone()
+            if not user or not _password_matches(password, user["password_hash"]):
+                raise ValueError("The password is incorrect.")
+        connection.execute("INSERT INTO account_email_verifications(user_id,verified_at) VALUES(?,?) "
+                           "ON CONFLICT(user_id) DO NOTHING", (user_id, _now()))
+        if purpose == "reset":
+            connection.execute("UPDATE users SET password_hash=? WHERE id=?", (_password_hash(password), user_id))
+            connection.execute("DELETE FROM auth_sessions WHERE user_id=?", (user_id,))
+            connection.execute("DELETE FROM account_action_tokens WHERE user_id=?", (user_id,))
+
+
 def _issue_session(user_id: str) -> tuple[str, str]:
     token = secrets.token_urlsafe(40)
     created = datetime.now(timezone.utc)
@@ -1047,7 +1176,9 @@ def _session_user(token: str) -> str | None:
         return None
     _initialize_database()
     with _database_connection() as connection:
-        row = connection.execute("SELECT user_id,expires_at FROM auth_sessions WHERE token_hash=?",
+        row = connection.execute("SELECT user_id,expires_at FROM auth_sessions WHERE token_hash=?"
+                                 + (" AND EXISTS(SELECT 1 FROM account_email_verifications v WHERE v.user_id=auth_sessions.user_id)"
+                                    if _verification_required() else ""),
                                  (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
     if not row or row["expires_at"] <= _now():
         return None
@@ -1072,10 +1203,14 @@ class _BearerAuthMiddleware:
         if not protected:
             await self.app(scope, receive, send)
             return
-        if path in {"/api/auth/register", "/api/auth/login"}:
+        public_auth_paths = {"/api/auth/register", "/api/auth/login", "/api/auth/forgot", "/api/auth/reset", "/api/auth/verify"}
+        if path in public_auth_paths or path == "/api/account/delete" or (
+            path.endswith("/ownership") and scope.get("method") == "POST"
+        ):
             client = scope.get("client") or ("unknown", 0)
             if os.environ.get("EXPENSE_SPLITTER_TRUST_PROXY_HEADERS") == "1":
-                forwarded_for = dict(scope.get("headers", [])).get(b"x-forwarded-for", b"").decode("ascii", "ignore")
+                header_name = os.environ.get("EXPENSE_SPLITTER_CLIENT_IP_HEADER", "x-forwarded-for").lower().encode("ascii", "ignore")
+                forwarded_for = dict(scope.get("headers", [])).get(header_name, b"").decode("ascii", "ignore")
                 if forwarded_for:
                     candidate = forwarded_for.split(",", 1)[0].strip()
                     try:
@@ -1104,8 +1239,9 @@ class _BearerAuthMiddleware:
             if limited:
                 await self._reject(send, 429, "Too many authentication attempts. Try again in a few minutes.")
                 return
-            await self.app(scope, receive, send)
-            return
+            if path in public_auth_paths:
+                await self.app(scope, receive, send)
+                return
         headers = dict(scope.get("headers", []))
         authorization = headers.get(b"authorization", b"")
         supplied = authorization.removeprefix(b"Bearer ").decode("utf-8", "ignore") if authorization.startswith(b"Bearer ") else ""
@@ -1135,6 +1271,9 @@ class _BearerAuthMiddleware:
                 return
             role = membership["role"]
             method = scope.get("method", "GET").upper()
+            if path.endswith(("/contacts", "/invites", "/backup", "/ownership")) and role != "owner":
+                await self._reject(send, 403, "Only the trip owner can access contacts, invitations, and backups.")
+                return
             owner_only = path.endswith("/invites") or "/members/" in path or path.endswith("/backup") or path.endswith("/settings") or path.endswith("/contacts") or path.endswith("/final-settlement")
             if owner_only and method not in {"GET", "HEAD"} and role != "owner":
                 await self._reject(send, 403, "Only the trip owner can manage this setting.")
@@ -1153,6 +1292,48 @@ class _BearerAuthMiddleware:
                     "headers": [(b"content-type", b"application/json"),
                                 (b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
+
+
+class _RequestLogMiddleware:
+    """Log operational failures without query strings, credentials or request bodies."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+        self.logger = logging.getLogger("uvicorn.error")
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request_id = uuid.uuid4().hex
+        started = time.monotonic()
+        status = 500
+        response_started = False
+
+        async def send_with_id(message: dict[str, Any]) -> None:
+            nonlocal status, response_started
+            if message["type"] == "http.response.start":
+                status = message["status"]
+                response_started = True
+                message["headers"] = list(message.get("headers", [])) + [(b"x-request-id", request_id.encode())]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_id)
+        except Exception as exc:
+            self.logger.error("request_error %s", json.dumps({"id": request_id, "type": type(exc).__name__}))
+            if not response_started:
+                await JSONResponse({"error": "An internal error occurred.", "request_id": request_id}, status_code=500)(scope, receive, send_with_id)
+        finally:
+            if status >= 500 or os.environ.get("EXPENSE_SPLITTER_REQUEST_LOGS") == "1":
+                parts = scope.get("path", "").strip("/").split("/")
+                area = "/".join(parts[:2]) if parts[0] == "api" and len(parts) > 1 else parts[0]
+                if area not in {"api/auth", "api/account", "api/trips", "api/admin", "api/invites",
+                                "api/notifications", "api/claimable-trips", "api/about", "healthz", "assets", "mcp"}:
+                    area = "other"
+                self.logger.log(logging.ERROR if status >= 500 else logging.INFO, "request %s",
+                                json.dumps({"id": request_id, "method": scope.get("method"), "area": area,
+                                            "status": status, "duration_ms": round((time.monotonic() - started) * 1000)}))
 
 
 class _SecurityHeadersMiddleware:
@@ -1211,6 +1392,11 @@ def _notify_trip(trip_id: str, user_id: str | None, message: str) -> None:
 
 async def _api_auth(request: Request) -> JSONResponse:
     operation = request.path_params["operation"]
+    if operation not in {"me", "logout", "register", "login", "forgot", "reset", "verify"}:
+        return JSONResponse({"error": "Unknown account operation."}, status_code=404)
+    if request.method != ("GET" if operation == "me" else "POST"):
+        return JSONResponse({"error": "Method not allowed."}, status_code=405)
+    _initialize_database()
     if operation == "me":
         user_id = _request_user_id(request)
         if not user_id:
@@ -1225,12 +1411,32 @@ async def _api_auth(request: Request) -> JSONResponse:
                                (hashlib.sha256(supplied.encode()).hexdigest(),))
         return JSONResponse({"status": "signed out"})
     try:
-        body = await request.json()
+        body = await _account_json(request)
+        if operation == "verify":
+            _consume_account_action(str(body.get("token", "")), "verify", str(body.get("password", "")))
+            return JSONResponse({"status": "Email verified. You can now sign in."})
+        if operation == "reset":
+            _consume_account_action(str(body.get("token", "")), "reset", str(body.get("password", "")))
+            return JSONResponse({"status": "Password updated. You can now sign in."})
         email = str(body.get("email", "")).strip().lower()
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
             raise ValueError("Enter a valid email address")
+        if operation == "forgot":
+            if not _email_delivery_configured():
+                return JSONResponse({"error": "Email delivery is not configured."}, status_code=503)
+            with _database_connection() as connection:
+                user = connection.execute("SELECT id FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+            background = BackgroundTask(_send_reset_safely, request, user["id"], email) if user else None
+            return JSONResponse({"status": "If an account exists, a password reset link has been sent."}, background=background)
         password = str(body.get("password", ""))
+        if len(password) > 1024:
+            raise ValueError("Password is too long.")
         if operation == "register":
+            registration_code = os.environ.get("EXPENSE_SPLITTER_REGISTRATION_CODE", "").strip()
+            if registration_code and not hmac.compare_digest(
+                str(body.get("registration_code", "")).encode(), registration_code.encode()
+            ):
+                raise ValueError("A valid registration access code is required.")
             display_name = str(body.get("display_name", "")).strip()
             if len(display_name) < 2:
                 raise ValueError("Enter your name")
@@ -1249,11 +1455,49 @@ async def _api_auth(request: Request) -> JSONResponse:
             if not user or not _password_matches(password, user["password_hash"]):
                 raise ValueError("Email or password is incorrect")
             user_id = user["id"]
+        if _verification_required():
+            with _database_connection() as connection:
+                verified = connection.execute("SELECT user_id FROM account_email_verifications WHERE user_id=?", (user_id,)).fetchone()
+            if not verified:
+                try:
+                    await asyncio.to_thread(_send_account_action, request, user_id, email, "verify")
+                except Exception:
+                    return JSONResponse({"error": "Could not send the verification email. Try signing in again later."}, status_code=503)
+                return JSONResponse({"verification_required": True, "status": "Check your email to verify your account."}, status_code=202)
         token, expires_at = _issue_session(user_id)
         with _database_connection() as connection:
             user = connection.execute("SELECT id,email,display_name FROM users WHERE id=?", (user_id,)).fetchone()
         return JSONResponse({"token": token, "expires_at": expires_at, "user": dict(user)}, status_code=201 if operation == "register" else 200)
     except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
+
+
+async def _api_delete_account(request: Request) -> JSONResponse:
+    user_id = _request_user_id(request)
+    if not user_id:
+        return JSONResponse({"error": "Sign in to delete your account."}, status_code=403)
+    try:
+        body = await _account_json(request)
+        password = str(body.get("password", ""))
+        if body.get("confirmation") != "DELETE MY ACCOUNT" or not 1 <= len(password) <= 1024:
+            raise ValueError("Enter your password and the required confirmation.")
+        with _database_connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            query = "SELECT id,email,password_hash FROM users WHERE id=?" + (" FOR UPDATE" if DATABASE_URL else "")
+            user = connection.execute(query, (user_id,)).fetchone()
+            if not user or not _password_matches(password, user["password_hash"]):
+                raise ValueError("Your password is incorrect.")
+            owned = connection.execute("SELECT trip_id FROM trip_members WHERE user_id=? AND role='owner'", (user_id,)).fetchall()
+            if owned and body.get("delete_owned_trips") is not True:
+                return JSONResponse({"error": "You own trips. Explicitly confirm deletion of all owned trips to continue."}, status_code=409)
+            for trip in owned:
+                connection.execute("DELETE FROM trips WHERE id=?", (trip["trip_id"],))
+            connection.execute("DELETE FROM trip_invites WHERE invited_by=? OR LOWER(invited_email)=LOWER(?)",
+                               (user_id, user["email"]))
+            connection.execute("UPDATE audit_log SET user_id=NULL,actor_name='Deleted account' WHERE user_id=?", (user_id,))
+            connection.execute("DELETE FROM users WHERE id=?", (user_id,))
+        return JSONResponse({"status": "Account deleted."})
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         return _api_error(exc)
 
 
@@ -1275,7 +1519,9 @@ async def _api_invites(request: Request) -> JSONResponse:
             with _database_connection() as connection:
                 connection.execute("INSERT INTO trip_invites(token_hash,trip_id,participant_name,role,invited_email,invited_by,expires_at,created_at) VALUES(?,?,?,?,?,?,?,?)",
                                    (hashlib.sha256(raw_token.encode()).hexdigest(), trip_id, participant, role, email, user_id, expires, _now()))
-            return JSONResponse({"invite_url": f"{str(request.base_url).rstrip('/')}/?invite={raw_token}",
+            public_url = (os.environ.get("EXPENSE_SPLITTER_PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+                          or str(request.base_url)).rstrip("/")
+            return JSONResponse({"invite_url": f"{public_url}/#invite={raw_token}",
                                  "participant_name": participant, "role": role, "expires_at": expires}, status_code=201)
         with _database_connection() as connection:
             rows = connection.execute("SELECT participant_name,role,invited_email,expires_at,accepted_at,created_at FROM trip_invites WHERE trip_id=? ORDER BY created_at DESC", (trip_id,)).fetchall()
@@ -1292,6 +1538,43 @@ async def _api_membership(request: Request) -> JSONResponse:
         row = connection.execute("SELECT participant_name,role FROM trip_members WHERE trip_id=? AND user_id=?",
                                  (request.path_params["trip_id"], user_id)).fetchone()
     return JSONResponse(dict(row) if row else {"error": "Not a trip member"}, status_code=200 if row else 404)
+
+
+async def _api_ownership(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+    user_id = _request_user_id(request)
+    if not user_id:
+        return JSONResponse({"error": "Sign in as the trip owner."}, status_code=403)
+    try:
+        if request.method == "GET":
+            with _database_connection() as connection:
+                rows = connection.execute("SELECT user_id,participant_name,role FROM trip_members WHERE trip_id=? AND user_id<>? AND role<>'owner' ORDER BY participant_name",
+                                          (trip_id, user_id)).fetchall()
+            return JSONResponse([dict(row) for row in rows])
+        body = await _account_json(request)
+        target = str(body.get("user_id", ""))
+        password = str(body.get("password", ""))
+        if body.get("confirmation") != "TRANSFER OWNERSHIP" or not target or target == user_id or not 1 <= len(password) <= 1024:
+            raise ValueError("Select a member and confirm the transfer.")
+        with _database_connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if DATABASE_URL:
+                for member_id in sorted((user_id, target)):
+                    connection.execute("SELECT id FROM users WHERE id=? FOR UPDATE", (member_id,)).fetchone()
+                connection.execute("SELECT id FROM trips WHERE id=? FOR UPDATE", (trip_id,)).fetchone()
+            user = connection.execute("SELECT password_hash FROM users WHERE id=?", (user_id,)).fetchone()
+            if not user or not _password_matches(password, user["password_hash"]):
+                raise ValueError("Your password is incorrect.")
+            owner = connection.execute("SELECT role FROM trip_members WHERE trip_id=? AND user_id=?", (trip_id, user_id)).fetchone()
+            member = connection.execute("SELECT role FROM trip_members WHERE trip_id=? AND user_id=?", (trip_id, target)).fetchone()
+            if not owner or owner["role"] != "owner" or not member or member["role"] == "owner":
+                raise ValueError("The selected member cannot receive ownership.")
+            connection.execute("UPDATE trip_members SET role='editor' WHERE trip_id=? AND user_id=?", (trip_id, user_id))
+            connection.execute("UPDATE trip_members SET role='owner' WHERE trip_id=? AND user_id=?", (trip_id, target))
+        _record_audit(trip_id, user_id, "transferred trip ownership", target)
+        return JSONResponse({"status": "Trip ownership transferred."})
+    except (ValueError, KeyError, TypeError) as exc:
+        return _api_error(exc)
 
 
 async def _api_claim_trip(request: Request) -> JSONResponse:
@@ -1722,7 +2005,9 @@ async def _api_expenses(request: Request) -> JSONResponse:
             return _api_error(exc)
     try:
         body = await request.json()
-        request_id = str(body.pop("client_request_id", ""))[:100]
+        request_id = body.pop("client_request_id", None)
+        if request_id is not None and (not isinstance(request_id, str) or not 1 <= len(request_id) <= 100):
+            raise ValueError("Invalid expense request identifier.")
         if request_id:
             with _database_connection() as connection:
                 prior = connection.execute("SELECT expense_id FROM expense_request_keys WHERE request_id=? AND trip_id=?", (request_id, trip_id)).fetchone()
@@ -1730,7 +2015,7 @@ async def _api_expenses(request: Request) -> JSONResponse:
                 existing = next((item for item in list_expenses(trip_id) if item["expense_id"] == prior["expense_id"]), None)
                 if existing:
                     return JSONResponse(existing, status_code=200)
-        result = add_expense(trip_id=trip_id, **body)
+        result = add_expense(trip_id=trip_id, client_request_id=request_id, **body)
         with _database_connection() as connection:
             setting = connection.execute("SELECT approval_required FROM trip_settings WHERE trip_id=?", (trip_id,)).fetchone()
             if setting and setting["approval_required"]:
@@ -1738,10 +2023,10 @@ async def _api_expenses(request: Request) -> JSONResponse:
                                    (_now(), result["expense_id"], _request_user_id(request)))
         _record_audit(trip_id, _request_user_id(request), "added expense", result.get("expense_id"), {"description": result.get("description")})
         _notify_trip(trip_id, _request_user_id(request), f"A new expense was added: {result.get('description')}.")
-        if request_id:
-            with _database_connection() as connection:
-                connection.execute("INSERT OR IGNORE INTO expense_request_keys(request_id,trip_id,expense_id,created_at) VALUES(?,?,?,?)", (request_id, trip_id, result["expense_id"], _now()))
         return JSONResponse(result, status_code=201)
+    except _DuplicateExpense as exc:
+        existing = next((item for item in list_expenses(trip_id) if item["expense_id"] == exc.expense_id), None)
+        return JSONResponse(existing or {"error": "The original expense was removed."}, status_code=200 if existing else 409)
     except (ValueError, KeyError, TypeError) as exc:
         return _api_error(exc)
 
@@ -1871,8 +2156,21 @@ async def _api_participants(request: Request) -> JSONResponse:
 def _deliver_email(recipient: str, subject: str, body: str) -> None:
     host = os.environ.get("EXPENSE_SPLITTER_SMTP_HOST", "")
     sender = os.environ.get("EXPENSE_SPLITTER_EMAIL_FROM", "")
+    brevo_key = os.environ.get("EXPENSE_SPLITTER_BREVO_API_KEY", "").strip()
+    if brevo_key and sender:
+        from email.utils import parseaddr
+        name, address = parseaddr(sender)
+        payload = json.dumps({"sender": {"name": name or "Budget Splitter", "email": address},
+                              "to": [{"email": recipient}], "subject": subject,
+                              "textContent": body}).encode("utf-8")
+        request = urllib.request.Request("https://api.brevo.com/v3/smtp/email", data=payload,
+                                         headers={"api-key": brevo_key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            if response.status >= 300:
+                raise RuntimeError(f"Email provider returned HTTP {response.status}.")
+        return
     if not host or not sender:
-        raise RuntimeError("Email delivery is not configured (SMTP host and sender are required).")
+        raise RuntimeError("Email delivery requires a sender and either Brevo or SMTP configuration.")
     from email.message import EmailMessage
     message = EmailMessage()
     message["From"], message["To"], message["Subject"] = sender, recipient, subject
@@ -1974,7 +2272,8 @@ async def _api_delivery_status(request: Request) -> JSONResponse:
     trip_id = request.path_params["trip_id"]
     trip = _trip(_load(trip_id), trip_id)
     return JSONResponse({"trip_id": trip_id, "email_configured": bool(
-        os.environ.get("EXPENSE_SPLITTER_SMTP_HOST") and os.environ.get("EXPENSE_SPLITTER_EMAIL_FROM")),
+        (os.environ.get("EXPENSE_SPLITTER_BREVO_API_KEY") or os.environ.get("EXPENSE_SPLITTER_SMTP_HOST"))
+        and os.environ.get("EXPENSE_SPLITTER_EMAIL_FROM")),
         "sms_configured": bool(os.environ.get("EXPENSE_SPLITTER_TWILIO_ACCOUNT_SID") and
                                 os.environ.get("EXPENSE_SPLITTER_TWILIO_AUTH_TOKEN") and
                                 os.environ.get("EXPENSE_SPLITTER_TWILIO_FROM"))})
@@ -2024,6 +2323,7 @@ def _web_routes() -> list[Any]:
         Route("/sw.js", _ui_service_worker),
         Mount("/assets", app=StaticFiles(directory=_WEB_DIR), name="assets"),
         Route("/api/auth/{operation:str}", _api_auth, methods=["GET", "POST"]),
+        Route("/api/account/delete", _api_delete_account, methods=["POST"]),
         Route("/api/invites/accept", _api_accept_invite, methods=["POST"]),
         Route("/api/notifications", _api_notifications, methods=["GET"]),
         Route("/api/notifications/{notification_id:str}", _api_notifications, methods=["PATCH"]),
@@ -2032,6 +2332,7 @@ def _web_routes() -> list[Any]:
         Route("/api/trips/restore", _api_restore_backup, methods=["POST"]),
         Route("/api/trips/{trip_id:str}/invites", _api_invites, methods=["GET", "POST"]),
         Route("/api/trips/{trip_id:str}/membership", _api_membership, methods=["GET"]),
+        Route("/api/trips/{trip_id:str}/ownership", _api_ownership, methods=["GET", "POST"]),
         Route("/api/trips/{trip_id:str}/claim", _api_claim_trip, methods=["POST"]),
         Route("/api/trips/{trip_id:str}/comments", _api_comments, methods=["GET", "POST"]),
         Route("/api/trips/{trip_id:str}/itinerary", _api_itinerary, methods=["GET", "POST"]),
@@ -2066,6 +2367,14 @@ def main() -> None:
         return
     if transport != "streamable-http":
         raise SystemExit("EXPENSE_SPLITTER_TRANSPORT must be 'stdio' or 'streamable-http'")
+    if os.environ.get("EXPENSE_SPLITTER_REQUIRE_POSTGRES") == "1" and (
+        not DATABASE_URL or urlsplit(DATABASE_URL).scheme not in {"postgres", "postgresql"} or psycopg is None
+    ):
+        raise SystemExit("Set a PostgreSQL EXPENSE_SPLITTER_DATABASE_URL for hosted deployments.")
+    if _verification_required():
+        public_url = os.environ.get("EXPENSE_SPLITTER_PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")
+        if urlsplit(public_url).scheme != "https" or not urlsplit(public_url).netloc or not _email_delivery_configured():
+            raise SystemExit("Email verification requires an HTTPS public URL and configured email delivery.")
     token = os.environ.get("EXPENSE_SPLITTER_TOKEN", "")
     if len(token) < 32:
         raise SystemExit("Set EXPENSE_SPLITTER_TOKEN to a random secret of at least 32 characters")
@@ -2084,7 +2393,8 @@ def main() -> None:
     app = Starlette(routes=_web_routes() + [Mount("/", app=mcp_app)], lifespan=lifespan)
     app.add_middleware(_BearerAuthMiddleware, token=token)
     app.add_middleware(_SecurityHeadersMiddleware)
-    uvicorn.run(app, host=host, port=port)
+    app.add_middleware(_RequestLogMiddleware)
+    uvicorn.run(app, host=host, port=port, access_log=False)
 
 
 if __name__ == "__main__":

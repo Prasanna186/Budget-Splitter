@@ -12,6 +12,17 @@
   const themeStorageKey = "budget_splitter_theme";
   const availableThemes = new Set(["postcard", "coastal", "lavender", "midnight"]);
   let authMode = "login";
+  const actionFragment = new URLSearchParams(location.hash.slice(1));
+  const pageQuery = new URLSearchParams(location.search);
+  const incomingInvite = actionFragment.get("invite") || pageQuery.get("invite");
+  if (incomingInvite) {
+    sessionStorage.setItem("budget_splitter_pending_invite", incomingInvite);
+    pageQuery.delete("invite");
+    history.replaceState(null, "", location.pathname + (pageQuery.toString() ? "?" + pageQuery.toString() : ""));
+  }
+  const accountAction = ["verify", "reset"].includes(actionFragment.get("account-action"))
+    ? { mode: actionFragment.get("account-action"), token: actionFragment.get("token") || "" } : null;
+  if (accountAction) history.replaceState(null, "", location.pathname + location.search);
   const categories = ["food", "accommodation", "transport", "activities", "groceries", "shopping", "other"];
   const outboxKey = "budget_splitter_offline_expenses";
   const categoryNames = { food: "Food & dining", accommodation: "Accommodation", transport: "Transport", activities: "Activities", groceries: "Groceries", shopping: "Shopping", other: "Other" };
@@ -153,9 +164,17 @@
   function setAuthMode(mode) {
     authMode = mode;
     const registering = mode === "register";
+    const action = mode === "verify" || mode === "reset";
+    const forgot = mode === "forgot";
+    $("#auth-email").closest("label").classList.toggle("hidden", action);
+    $("#auth-email").required = !action;
+    $("#auth-password").closest("label").classList.toggle("hidden", forgot);
+    $("#auth-password").required = !forgot;
+    $("#auth-forgot").classList.toggle("hidden", mode !== "login");
     $("#auth-name-wrap").classList.toggle("hidden", !registering);
+    $("#auth-code-wrap").classList.toggle("hidden", !registering);
     $("#auth-name").required = registering;
-    $("#auth-password").autocomplete = registering ? "new-password" : "current-password";
+    $("#auth-password").autocomplete = registering || mode === "reset" ? "new-password" : "current-password";
     $("#auth-kicker").textContent = registering ? "START YOUR SHARED WORKSPACE" : "WELCOME BACK";
     $("#auth-title").textContent = registering ? "Create your account" : "Sign in to your trips";
     $("#auth-subtitle").textContent = registering ? "Bring your group’s plans and expenses together." : "Pick up where your group left off.";
@@ -163,13 +182,28 @@
     $("#auth-switch-copy").innerHTML = registering
       ? 'Already have an account? <button type="button" id="auth-switch">Sign in</button>'
       : 'New to Budget Splitter? <button type="button" id="auth-switch">Create an account</button>';
+    if (forgot || action) {
+      const details = {
+        forgot: ["Reset your password", "Enter your account email to request a reset link.", "Send reset link"],
+        reset: ["Choose a new password", "Use at least 10 characters.", "Update password"],
+        verify: ["Verify your email", "Enter the password you used to create your account.", "Verify email"]
+      }[mode];
+      $("#auth-title").textContent = details[0];
+      $("#auth-subtitle").textContent = details[1];
+      $("#auth-submit").textContent = details[2];
+      $("#auth-switch-copy").innerHTML = '<button type="button" id="auth-switch">Back to sign in</button>';
+    }
     bindAuthSwitch();
     $("#auth-error").textContent = "";
+    $("#auth-status").textContent = "";
     $("#auth-form").reset();
-    $("#auth-email").focus({ preventScroll: true });
+    $(action ? "#auth-password" : "#auth-email").focus({ preventScroll: true });
   }
   function bindAuthSwitch() {
-    $("#auth-switch").addEventListener("click", () => setAuthMode(authMode === "login" ? "register" : "login"));
+    $("#auth-switch").addEventListener("click", () => {
+      if (accountAction) accountAction.token = "";
+      setAuthMode(authMode === "login" ? "register" : "login");
+    });
   }
   function showClaimTripDialog() {
     $("#claim-trip-error").textContent = ""; $("#claim-admin-token").value = "";
@@ -212,17 +246,25 @@
     button.disabled = true;
     try {
       const body = { email: $("#auth-email").value.trim(), password: $("#auth-password").value };
-      if (operation === "register") body.display_name = $("#auth-name").value.trim();
+      if (operation === "register") {
+        body.display_name = $("#auth-name").value.trim();
+        body.registration_code = $("#auth-code").value;
+      }
       const response = await fetch(`${state.base}/api/auth/${operation}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Could not sign in.");
+      if (result.verification_required) {
+        setAuthMode("login");
+        $("#auth-status").textContent = result.status + " Open the link and enter your password.";
+        return;
+      }
       state.token = result.token; state.user = result.user;
       sessionStorage.setItem("budget_splitter_token", state.token);
       await loadDashboard();
       $("#auth-page").classList.add("hidden");
       $(".app-shell").classList.remove("hidden");
       updateProfileUI();
-      const hadInvite = new URLSearchParams(location.search).has("invite");
+      const hadInvite = Boolean(sessionStorage.getItem("budget_splitter_pending_invite"));
       try { await acceptPendingInvite(); }
       catch (inviteFailure) { showToast(inviteFailure.message || "This invite link could not be accepted.", true); }
       if (!hadInvite) showToast(`Welcome, ${result.user.display_name}.`);
@@ -234,6 +276,26 @@
         : failure.message;
     }
     finally { button.disabled = false; }
+  }
+  async function submitAccountAction() {
+    const button = $("#auth-submit");
+    $("#auth-error").textContent = "";
+    $("#auth-status").textContent = "";
+    button.disabled = true;
+    try {
+      const body = authMode === "forgot" ? { email: $("#auth-email").value.trim() }
+        : { token: accountAction?.token || "", password: $("#auth-password").value };
+      const response = await fetch(`${location.origin}/api/auth/${authMode}`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || "Could not complete this request.");
+      if (accountAction && authMode !== "forgot") accountAction.token = "";
+      setAuthMode("login");
+      $("#auth-status").textContent = result.status;
+    } catch (error) {
+      $("#auth-error").textContent = error instanceof TypeError ? "Could not reach the server." : error.message;
+    } finally { button.disabled = false; }
   }
   function setConnection(online) {
     updateProfileUI();
@@ -345,10 +407,10 @@
     } catch (error) { showToast(error.message, true); }
   }
   async function acceptPendingInvite() {
-    const token = new URLSearchParams(location.search).get("invite");
+    const token = sessionStorage.getItem("budget_splitter_pending_invite");
     if (!token || !state.token || state.demo) return;
     const joined = await api("/api/invites/accept", { method: "POST", body: JSON.stringify({ token }) });
-    history.replaceState({}, "", location.pathname);
+    sessionStorage.removeItem("budget_splitter_pending_invite");
     await loadDashboard(); await openTrip(joined.trip_id);
     showToast(`Joined ${state.trip?.name || "the trip"}.`);
   }
@@ -566,7 +628,7 @@
       const currency = localStorage.getItem(currencyPreferenceKey(person)) || state.trip.currency;
       const contact = contactsByName[person] || {};
       const hasContact = Boolean(contact.email || contact.phone);
-      return `<div class="currency-share-row" data-share-person="${escapeHtml(person)}"><div class="member-summary-header"><div class="currency-share-person"><span class="mini-avatar">${escapeHtml(person.slice(0, 1).toUpperCase())}</span><strong>${escapeHtml(person)}</strong></div>${canSendSummary ? `<button type="button" class="button button-primary member-summary-send" data-send-member="${escapeHtml(person)}" aria-label="Send trip settlement summary to ${escapeHtml(person)}" ${hasContact ? "" : "disabled title=\"Save an email or phone number first\""}><span aria-hidden="true">✉</span> Send summary</button>` : ""}</div><label>Receives in<select data-share-currency>${currencySelectOptions(currency)}</select></label><label>Rate · 1 ${escapeHtml(state.trip.currency)} =<input data-share-rate type="number" min="0.00000001" step="any" value="1" aria-label="Exchange rate for ${escapeHtml(person)}"></label><span class="currency-share-value" data-share-value>—</span><div class="currency-share-actions"><button class="button button-secondary" data-fetch-rate>Get rate</button><button class="button button-primary" data-copy-share>Copy summary</button></div><small class="currency-share-note" data-share-note>Choose a currency and get a reference rate. You can edit it manually.</small><form class="contact-form" data-contact-person="${escapeHtml(person)}"><label>Email<input type="email" name="email" maxlength="254" value="${escapeHtml(contact.email || "")}" placeholder="friend@example.com"></label><label>Mobile · international format<input type="tel" name="phone" value="${escapeHtml(contact.phone || "")}" placeholder="+<country code><number>" autocomplete="tel"></label><button class="button button-secondary">Save contact</button></form></div>`;
+      return `<div class="currency-share-row" data-share-person="${escapeHtml(person)}"><div class="member-summary-header"><div class="currency-share-person"><span class="mini-avatar">${escapeHtml(person.slice(0, 1).toUpperCase())}</span><strong>${escapeHtml(person)}</strong></div>${canSendSummary ? `<button type="button" class="button button-primary member-summary-send" data-send-member="${escapeHtml(person)}" aria-label="Send trip settlement summary to ${escapeHtml(person)}" ${hasContact ? "" : "disabled title=\"Save an email or phone number first\""}><span aria-hidden="true">✉</span> Send summary</button>` : ""}</div><label>Receives in<select data-share-currency>${currencySelectOptions(currency)}</select></label><label>Rate · 1 ${escapeHtml(state.trip.currency)} =<input data-share-rate type="number" min="0.00000001" step="any" value="1" aria-label="Exchange rate for ${escapeHtml(person)}"></label><span class="currency-share-value" data-share-value>—</span><div class="currency-share-actions"><button class="button button-secondary" data-fetch-rate>Get rate</button><button class="button button-primary" data-copy-share>Copy summary</button></div><small class="currency-share-note" data-share-note>Choose a currency and get a reference rate. You can edit it manually.</small>${canSendSummary ? `<form class="contact-form" data-contact-person="${escapeHtml(person)}"><label>Email<input type="email" name="email" maxlength="254" value="${escapeHtml(contact.email || "")}" placeholder="friend@example.com"></label><label>Mobile · international format<input type="tel" name="phone" value="${escapeHtml(contact.phone || "")}" placeholder="+<country code><number>" autocomplete="tel"></label><button class="button button-secondary">Save contact</button></form>` : ""}</div>`;
     }).join("");
     $("#tab-settlements").innerHTML = `<article class="panel-card"><div class="panel-title-row"><div><h3>Record a repayment</h3><span class="subtle-label">Payments are reflected in everyone's updated balance</span></div></div>
       ${debtors.length && creditors.length ? `<form class="settlement-form" id="settlement-form"><label>Paid by<select name="paid_by">${debtors.map(name => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label>Paid to<select name="paid_to">${creditors.map(name => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label>Amount (${escapeHtml(state.trip.currency)})<input name="amount" required type="number" min="0.01" step="0.01" placeholder="0.00"></label><button class="button button-primary">Record payment</button></form>` : `<div class="empty-inline">No payments are due right now.</div>`}
@@ -700,21 +762,21 @@
   }
   async function loadTripDetails() {
     const id = encodeURIComponent(state.trip.trip_id);
-    [state.expenses, state.balances, state.budget, state.settlements, state.itinerary, state.comments, state.personBudgets, state.activity, state.recurring, state.tripRole, state.tripSettings, state.contacts, state.deliveryStatus] = await Promise.all([
+    state.tripRole = await api(`/api/trips/${id}/membership`);
+    [state.expenses, state.balances, state.budget, state.settlements, state.itinerary, state.comments, state.personBudgets, state.activity, state.recurring, state.tripSettings, state.deliveryStatus] = await Promise.all([
       api(`/api/trips/${id}/expenses`), api(`/api/trips/${id}/balances`),
       api(`/api/trips/${id}/budget`), api(`/api/trips/${id}/settlements`),
       api(`/api/trips/${id}/itinerary`), api(`/api/trips/${id}/comments`),
       api(`/api/trips/${id}/person-budgets`), api(`/api/trips/${id}/activity`),
       api(`/api/trips/${id}/recurring`),
-      api(`/api/trips/${id}/membership`),
       api(`/api/trips/${id}/settings`),
-      api(`/api/trips/${id}/contacts`),
       api(`/api/trips/${id}/delivery-status`),
     ]);
+    state.contacts = state.tripRole?.role === "owner" ? await api(`/api/trips/${id}/contacts`) : [];
     $("#expense-count").textContent = state.expenses.length;
     $("#trip-name-heading").textContent = state.trip.name;
     $("#trip-meta").textContent = `${state.trip.participants.join(" · ")}  ·  ${state.trip.currency} reporting currency`;
-    ["#invite-friend-button", "#backup-button", "#restore-button"].forEach(selector => $(selector).classList.toggle("hidden", state.tripRole?.role !== "owner"));
+    ["#invite-friend-button", "#backup-button", "#restore-button", "#transfer-ownership-button"].forEach(selector => $(selector).classList.toggle("hidden", state.tripRole?.role !== "owner"));
     $("#trip-emoji").textContent = icons[(state.trips.findIndex(item => item.trip_id === state.trip.trip_id) + icons.length) % icons.length];
     renderTab();
   }
@@ -1099,12 +1161,45 @@
   $("#trip-dialog").addEventListener("close", () => { $("#trip-form").reset(); $("#trip-currency-input").value = "USD"; showTripDetailsStep(); });
   $("#invite-friend-button").addEventListener("click", showInviteDialog);
   $("#invite-form").addEventListener("submit", createInvite);
+  $("#transfer-ownership-button").addEventListener("click", async () => {
+    const form = $("#transfer-ownership-form");
+    form.reset();
+    $("#transfer-ownership-error").textContent = "";
+    try {
+      const members = await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/ownership`);
+      if (!members.length) throw new Error("Invite a member who has joined the trip before transferring ownership.");
+      form.elements.user_id.innerHTML = members.map(member => `<option value="${escapeHtml(member.user_id)}">${escapeHtml(member.participant_name)} · ${escapeHtml(member.role)}</option>`).join("");
+      $("#transfer-ownership-dialog").showModal();
+    } catch (error) { showToast(error.message, true); }
+  });
+  $("#transfer-ownership-close").addEventListener("click", () => $("#transfer-ownership-dialog").close());
+  $("#transfer-ownership-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const button = form.querySelector('[type="submit"]');
+    button.disabled = true;
+    $("#transfer-ownership-error").textContent = "";
+    try {
+      await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/ownership`, { method: "POST", body: JSON.stringify({
+        user_id: data.get("user_id"), password: data.get("password"), confirmation: data.get("confirmation")
+      }) });
+      form.reset();
+      $("#transfer-ownership-dialog").close();
+      await loadDashboard();
+      await loadTripDetails();
+      showToast("Trip ownership transferred.");
+    } catch (error) { $("#transfer-ownership-error").textContent = error.message; }
+    finally { button.disabled = false; }
+  });
   $("#auth-form").addEventListener("submit", event => {
     event.preventDefault();
     if (!event.currentTarget.reportValidity()) return;
-    authenticateAccount(authMode);
+    if (["forgot", "verify", "reset"].includes(authMode)) submitAccountAction();
+    else authenticateAccount(authMode);
   });
   bindAuthSwitch();
+  $("#auth-forgot").addEventListener("click", () => setAuthMode("forgot"));
   $("#password-toggle").addEventListener("click", event => {
     const password = $("#auth-password");
     const reveal = password.type === "password";
@@ -1118,6 +1213,32 @@
   $("#sidebar-about-button").addEventListener("click", showAbout);
   $("#about-close").addEventListener("click", () => $("#about-dialog").close());
   $("#sign-out-button").addEventListener("click", signOut);
+  $("#delete-account-button").addEventListener("click", () => {
+    $("#delete-account-form").reset();
+    $("#delete-account-error").textContent = "";
+    $("#delete-account-dialog").showModal();
+  });
+  $("#delete-account-close").addEventListener("click", () => $("#delete-account-dialog").close());
+  $("#delete-account-form").addEventListener("submit", async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const button = form.querySelector('[type="submit"]');
+    button.disabled = true;
+    $("#delete-account-error").textContent = "";
+    try {
+      await api("/api/account/delete", { method: "POST", body: JSON.stringify({
+        password: data.get("password"), confirmation: data.get("confirmation"),
+        delete_owned_trips: data.get("delete_owned_trips") === "on"
+      }) });
+      localStorage.removeItem(outboxKey);
+      form.reset();
+      $("#delete-account-dialog").close();
+      await signOut();
+      $("#auth-status").textContent = "Your account was deleted.";
+    } catch (error) { $("#delete-account-error").textContent = error.message; }
+    finally { button.disabled = false; }
+  });
   $("#theme-button").addEventListener("click", showThemeDialog);
   $("#theme-close").addEventListener("click", () => $("#theme-dialog").close());
   $$("[data-theme-choice]").forEach(button => button.addEventListener("click", () => applyTheme(button.dataset.themeChoice)));
@@ -1149,7 +1270,10 @@
     if (target) { state.tab = target.dataset.goto; renderTab(); }
     if (event.target.closest("[data-add-expense]")) showExpenseDialog();
   });
-  if (state.demo) {
+  if (accountAction) {
+    showAuthPage();
+    setAuthMode(accountAction.mode);
+  } else if (state.demo) {
     document.body.classList.add("demo-mode");
     $("#demo-banner").classList.remove("hidden");
     $("#new-trip-button").disabled = true;

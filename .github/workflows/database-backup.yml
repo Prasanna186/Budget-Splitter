@@ -1,0 +1,41 @@
+name: Encrypted database backup
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    if: vars.ENABLE_DATABASE_BACKUPS == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Dump and encrypt
+        env:
+          DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DATABASE_URL:?Missing BACKUP_DATABASE_URL}"
+          : "${BACKUP_PASSPHRASE:?Missing BACKUP_PASSPHRASE}"
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+          mkdir -p "$RUNNER_TEMP/encrypted-backups"
+          docker run --rm --env DATABASE_URL postgres:18 sh -c \
+            'pg_dump --format=custom --no-owner --no-acl --dbname="$DATABASE_URL"' > "$workdir/database.dump"
+          docker run --rm -i postgres:18 pg_restore --list < "$workdir/database.dump" > /dev/null
+          printf '%s' "$BACKUP_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 0 --symmetric --cipher-algo AES256 --s2k-digest-algo SHA512 \
+            --output "$RUNNER_TEMP/encrypted-backups/database.dump.gpg" "$workdir/database.dump"
+      - name: Upload encrypted backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: database-backup-${{ github.run_id }}
+          path: ${{ runner.temp }}/encrypted-backups/database.dump.gpg
+          retention-days: 14
+          if-no-files-found: error
