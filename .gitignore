@@ -11,3 +11,9 @@ uv.lock
 server.*.log
 
 backups/
+.android-signing/
+android/.gradle/
+android/**/build/
+android/local.properties
+*.jks
+*.keystore
