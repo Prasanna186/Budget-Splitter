@@ -22,6 +22,7 @@ import subprocess
 import shutil
 from urllib.parse import parse_qsl, unquote, urlsplit
 import urllib.parse
+import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -1120,17 +1121,22 @@ def _send_account_action(request: Request, user_id: str, email: str, purpose: st
     subject = "Verify your Budget Splitter email" if purpose == "verify" else "Reset your Budget Splitter password"
     try:
         _deliver_email(email, subject, f"{subject}\n\nOpen this link to continue:\n{link}\n\nIf you did not request this, you can ignore this email.")
-    except Exception:
+    except Exception as exc:
+        status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+        logging.getLogger("uvicorn.error").error(
+            "Account email delivery failed purpose=%s error_type=%s http_status=%s",
+            purpose, type(exc).__name__, status or "unavailable")
         with _database_connection() as connection:
             connection.execute("DELETE FROM account_action_tokens WHERE token_hash=?", (digest,))
         raise
+    logging.getLogger("uvicorn.error").info("Account email accepted by provider purpose=%s", purpose)
 
 
 def _send_reset_safely(request: Request, user_id: str, email: str) -> None:
     try:
         _send_account_action(request, user_id, email, "reset")
-    except Exception:
-        logging.getLogger("uvicorn.error").error("Password reset email delivery failed.")
+    except Exception as exc:
+        logging.getLogger("uvicorn.error").error("Password reset failed error_type=%s", type(exc).__name__)
 
 
 def _consume_account_action(token: str, purpose: str, password: str = "") -> None:
@@ -1426,6 +1432,8 @@ async def _api_auth(request: Request) -> JSONResponse:
                 return JSONResponse({"error": "Email delivery is not configured."}, status_code=503)
             with _database_connection() as connection:
                 user = connection.execute("SELECT id FROM users WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+            if not user:
+                logging.getLogger("uvicorn.error").info("Password reset requested for an unknown account")
             background = BackgroundTask(_send_reset_safely, request, user["id"], email) if user else None
             return JSONResponse({"status": "If an account exists, a password reset link has been sent."}, background=background)
         password = str(body.get("password", ""))
