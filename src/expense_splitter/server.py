@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import asyncio
+import atexit
 import copy
 import csv
 import io
@@ -48,9 +49,14 @@ DATABASE_URL = os.environ.get("EXPENSE_SPLITTER_DATABASE_URL", "").strip()
 try:
     import psycopg
     from psycopg.rows import dict_row
+    from psycopg_pool import ConnectionPool
 except ImportError:
     psycopg = None
     dict_row = None
+    ConnectionPool = None
+_postgres_pool = None
+_postgres_pool_url = ""
+_postgres_pool_lock = threading.Lock()
 DatabaseIntegrityErrors = (sqlite3.IntegrityError,) + ((psycopg.IntegrityError,) if psycopg else ())
 try:
     import redis.asyncio as redis_async
@@ -101,18 +107,10 @@ def _category(value: str) -> str:
 @contextmanager
 def _database_connection():
     if DATABASE_URL:
-        if psycopg is None:
+        if psycopg is None or ConnectionPool is None:
             raise RuntimeError("PostgreSQL support requires the psycopg package; install the project dependencies.")
-        raw = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=20)
-        connection = _PostgresConnection(raw)
-        try:
-            yield connection
-            raw.commit()
-        except Exception:
-            raw.rollback()
-            raise
-        finally:
-            raw.close()
+        with _postgres_connection_pool().connection() as raw:
+            yield _PostgresConnection(raw)
         return
     DATABASE_FILE.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATABASE_FILE, timeout=20)
@@ -127,6 +125,30 @@ def _database_connection():
         raise
     finally:
         connection.close()
+
+
+def _postgres_connection_pool():
+    global _postgres_pool, _postgres_pool_url
+    with _postgres_pool_lock:
+        if _postgres_pool is None or _postgres_pool_url != DATABASE_URL:
+            if _postgres_pool is not None:
+                _postgres_pool.close()
+            _postgres_pool = ConnectionPool(
+                conninfo=DATABASE_URL, min_size=0, max_size=8, max_idle=45,
+                timeout=20, max_waiting=64, check=ConnectionPool.check_connection,
+                kwargs={"row_factory": dict_row, "connect_timeout": 20, "prepare_threshold": None},
+                open=True,
+            )
+            _postgres_pool_url = DATABASE_URL
+        return _postgres_pool
+
+
+def _close_postgres_pool() -> None:
+    if _postgres_pool is not None:
+        _postgres_pool.close()
+
+
+atexit.register(_close_postgres_pool)
 
 
 class _HybridRow(dict):
@@ -438,7 +460,7 @@ def migrate_sqlite_to_postgres(source_path: str) -> dict[str, int]:
     return counts
 
 
-def _load(trip_id: str | None = None) -> dict[str, Any]:
+def _load(trip_id: str | None = None, *, include_receipts: bool = True) -> dict[str, Any]:
     _initialize_database()
     trip_filter = " WHERE id = ?" if trip_id is not None else ""
     child_filter = " WHERE trip_id = ?" if trip_id is not None else ""
@@ -475,7 +497,11 @@ def _load(trip_id: str | None = None) -> dict[str, Any]:
         for row in connection.execute(share_query, params):
             shares_by_expense.setdefault(row["expense_id"], {})[row["participant_name"]] = row["amount_minor"]
             trip_shares_by_expense.setdefault(row["expense_id"], {})[row["participant_name"]] = row["trip_amount_minor"]
-        for row in connection.execute(f"SELECT * FROM expenses{child_filter} ORDER BY trip_id,position", params):
+        expense_columns = "*" if include_receipts else (
+            "id,trip_id,description,amount_minor,currency,trip_amount_minor,exchange_rate_to_trip,"
+            "paid_by,category,spent_on,created_at,updated_at,receipt_mime_type,"
+            "CASE WHEN receipt_data_base64 IS NOT NULL AND receipt_data_base64 <> '' THEN 'present' ELSE NULL END AS receipt_data_base64")
+        for row in connection.execute(f"SELECT {expense_columns} FROM expenses{child_filter} ORDER BY trip_id,position", params):
             receipt = None
             if row["receipt_mime_type"] and row["receipt_data_base64"]:
                 receipt = {"mime_type": row["receipt_mime_type"], "data_base64": row["receipt_data_base64"]}
@@ -914,7 +940,9 @@ def list_trips(user_id: str | None = None) -> list[dict[str, Any]]:
                    FROM trips t {visibility} LEFT JOIN expenses e ON e.trip_id=t.id
                    GROUP BY t.id,t.created_at ORDER BY t.created_at""", params
             ).fetchall()
-            people = connection.execute("SELECT trip_id,name FROM participants ORDER BY trip_id,position").fetchall()
+            people_filter = " WHERE trip_id IN (SELECT trip_id FROM trip_members WHERE user_id=?)" if user_id else ""
+            people = connection.execute("SELECT trip_id,name FROM participants" + people_filter +
+                                        " ORDER BY trip_id,position", params).fetchall()
         participants: dict[str, list[str]] = {}
         for person in people:
             participants.setdefault(person["trip_id"], []).append(person["name"])
@@ -927,7 +955,7 @@ def list_trips(user_id: str | None = None) -> list[dict[str, Any]]:
 def list_expenses(trip_id: str) -> list[dict[str, Any]]:
     """List a trip's expenses, splits, currencies, conversion rates, and receipt availability."""
     with _lock:
-        trip = _trip(_load(trip_id), trip_id)
+        trip = _trip(_load(trip_id, include_receipts=False), trip_id)
         return [_expense_view(expense, trip) for expense in trip["expenses"]]
 
 
@@ -935,7 +963,7 @@ def list_expenses(trip_id: str) -> list[dict[str, Any]]:
 def get_budget_summary(trip_id: str) -> dict[str, Any]:
     """Compare trip and category budgets with current spending in the trip's reporting currency."""
     with _lock:
-        trip = _trip(_load(trip_id), trip_id)
+        trip = _trip(_load(trip_id, include_receipts=False), trip_id)
         budget = trip.get("budget", {"total_minor": None, "categories_minor": {}})
         by_category: dict[str, int] = {}
         total_spent = 0
@@ -1053,9 +1081,16 @@ def list_settlements(trip_id: str) -> list[dict[str, Any]]:
 def get_balances(trip_id: str) -> dict[str, Any]:
     """Calculate net balances in the trip's reporting currency and suggest repayments."""
     with _lock:
-        trip = _trip(_load(trip_id), trip_id)
+        trip = _trip(_load(trip_id, include_receipts=False), trip_id)
         balances = _calculate_balances(trip)
 
+    settlements = _suggested_settlements(balances, trip["currency"])
+    return {"trip_id": trip_id, "trip_name": trip["name"], "reporting_currency": trip["currency"],
+            "balances": {person: _money(value, trip["currency"]) for person, value in balances.items()},
+            "settlements": settlements}
+
+
+def _suggested_settlements(balances: dict[str, int], currency: str) -> list[dict[str, Any]]:
     debtors = [[person, -value] for person, value in balances.items() if value < 0]
     creditors = [[person, value] for person, value in balances.items() if value > 0]
     settlements = []
@@ -1065,16 +1100,60 @@ def get_balances(trip_id: str) -> dict[str, Any]:
         creditor, due = creditors[creditor_index]
         transfer = min(owed, due)
         settlements.append({"from": debtor, "to": creditor,
-                            "amount": _money(transfer, trip["currency"])})
+                            "amount": _money(transfer, currency)})
         debtors[debtor_index][1] -= transfer
         creditors[creditor_index][1] -= transfer
         if debtors[debtor_index][1] == 0:
             debtor_index += 1
         if creditors[creditor_index][1] == 0:
             creditor_index += 1
-    return {"trip_id": trip_id, "trip_name": trip["name"], "reporting_currency": trip["currency"],
-            "balances": {person: _money(value, trip["currency"]) for person, value in balances.items()},
-            "settlements": settlements}
+    return settlements
+
+
+def _dashboard_summary(user_id: str | None) -> dict[str, Any]:
+    """Calculate dashboard totals without loading receipt images or fetching each trip separately."""
+    with _lock:
+        trips = list_trips(user_id)
+        balances = {trip["trip_id"]: dict.fromkeys(trip["participants"], 0) for trip in trips}
+        spent = dict.fromkeys(balances, 0)
+        if not trips:
+            return {"trips": trips, "summaries": {}, "settlement_count": 0}
+        visibility = " WHERE id IN (SELECT trip_id FROM trip_members WHERE user_id=?)" if user_id else ""
+        params = (user_id,) if user_id else ()
+        visible = f"WITH visible AS (SELECT id FROM trips{visibility}) "
+        with _database_connection() as connection:
+            approvals: dict[str, list[str]] = {}
+            for row in connection.execute(visible + """SELECT a.expense_id,a.status FROM expense_approvals a
+                    JOIN expenses e ON e.id=a.expense_id JOIN visible v ON v.id=e.trip_id""", params):
+                approvals.setdefault(row["expense_id"], []).append(row["status"])
+            approved: dict[str, str] = {}
+            for row in connection.execute(visible + """SELECT e.id,e.trip_id,e.paid_by,e.trip_amount_minor,e.created_at,
+                    s.approval_required,s.approval_since FROM expenses e JOIN visible v ON v.id=e.trip_id
+                    LEFT JOIN trip_settings s ON s.trip_id=e.trip_id""", params):
+                trip_id = row["trip_id"]
+                if trip_id not in balances:
+                    continue
+                statuses = approvals.get(row["id"], [])
+                if row["approval_required"] and row["created_at"] >= (row["approval_since"] or "") and not (
+                        statuses and all(status == "approved" for status in statuses)):
+                    continue
+                approved[row["id"]] = trip_id
+                spent[trip_id] += row["trip_amount_minor"]
+                balances[trip_id][row["paid_by"]] += row["trip_amount_minor"]
+            for row in connection.execute(visible + """SELECT s.expense_id,s.participant_name,s.trip_amount_minor
+                    FROM expense_shares s JOIN expenses e ON e.id=s.expense_id JOIN visible v ON v.id=e.trip_id""", params):
+                trip_id = approved.get(row["expense_id"])
+                if trip_id:
+                    balances[trip_id][row["participant_name"]] -= row["trip_amount_minor"]
+            for row in connection.execute(visible + """SELECT p.trip_id,p.paid_by,p.paid_to,p.amount_minor
+                    FROM settlements p JOIN visible v ON v.id=p.trip_id""", params):
+                if row["trip_id"] in balances:
+                    balances[row["trip_id"]][row["paid_by"]] += row["amount_minor"]
+                    balances[row["trip_id"]][row["paid_to"]] -= row["amount_minor"]
+        summaries = {trip["trip_id"]: {"total": {"spent": _money(spent[trip["trip_id"]], trip["currency"])}}
+                     for trip in trips}
+        count = sum(len(_suggested_settlements(balances[trip["trip_id"]], trip["currency"])) for trip in trips)
+        return {"trips": trips, "summaries": summaries, "settlement_count": count}
 
 
 def _password_hash(password: str, salt: bytes | None = None) -> str:
@@ -2021,6 +2100,8 @@ def _validated_contact(email_value: Any, phone_value: Any, *, require_one: bool 
 
 async def _api_trips(request: Request) -> JSONResponse:
     if request.method == "GET":
+        if request.query_params.get("summary") == "1":
+            return JSONResponse(_dashboard_summary(_request_user_id(request)))
         return JSONResponse(list_trips(_request_user_id(request)))
     try:
         body = await request.json()
@@ -2072,10 +2153,16 @@ async def _api_expenses(request: Request) -> JSONResponse:
             expenses = list_expenses(trip_id)
             with _database_connection() as connection:
                 setting = connection.execute("SELECT approval_required,approval_since FROM trip_settings WHERE trip_id=?", (trip_id,)).fetchone()
+                approvals_by_expense: dict[str, list[dict[str, Any]]] = {}
+                for row in connection.execute("""SELECT a.expense_id,u.display_name AS author,a.status,a.note
+                        FROM expense_approvals a JOIN users u ON u.id=a.user_id
+                        JOIN expenses e ON e.id=a.expense_id WHERE e.trip_id=?""", (trip_id,)):
+                    approvals_by_expense.setdefault(row["expense_id"], []).append(
+                        {"author": row["author"], "status": row["status"], "note": row["note"]})
                 for expense in expenses:
-                    approvals = connection.execute("SELECT u.display_name AS author,a.status,a.note FROM expense_approvals a JOIN users u ON u.id=a.user_id WHERE a.expense_id=?", (expense["expense_id"],)).fetchall()
+                    approvals = approvals_by_expense.get(expense["expense_id"], [])
                     expense["approval_required"] = bool(setting["approval_required"]) if setting else False
-                    expense["approvals"] = [dict(row) for row in approvals]
+                    expense["approvals"] = approvals
                     expense["pending_approvals"] = sum(row["status"] == "pending" for row in approvals)
                     expense["flagged_approvals"] = sum(row["status"] == "flagged" for row in approvals)
             return JSONResponse(expenses)

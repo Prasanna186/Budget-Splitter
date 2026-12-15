@@ -58,13 +58,15 @@ class LaunchChecks(unittest.IsolatedAsyncioTestCase):
         self.app.add_middleware(appcode._BearerAuthMiddleware, token="test-admin-token")
 
     async def request(self, method, path, body=None, token=None):
+        parsed = urlsplit(path)
+        path = parsed.path
         data = json.dumps(body or {}).encode()
         headers = [(b"host", b"example.com"), (b"content-type", b"application/json")]
         if token:
             headers.append((b"authorization", ("Bearer " + token).encode()))
         scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
                  "method": method, "scheme": "https", "path": path, "raw_path": path.encode(),
-                 "query_string": b"", "headers": headers, "client": ("127.0.0.1", 1234),
+                 "query_string": parsed.query.encode(), "headers": headers, "client": ("127.0.0.1", 1234),
                  "server": ("example.com", 443)}
         sent = False
         messages = []
@@ -153,6 +155,15 @@ class LaunchChecks(unittest.IsolatedAsyncioTestCase):
         self.assertIn(status, (200, 201))
         self.assertEqual((await self.request("POST", base + "/settlements",
                                               {"paid_by": "Editor", "paid_to": "Owner", "amount": "3.34"}, editor))[0], 400)
+        status, dashboard = await self.request("GET", "/api/trips?summary=1", token=owner)
+        self.assertEqual(status, 200, dashboard)
+        trip_id = base.rsplit("/", 1)[1]
+        self.assertEqual(dashboard["summaries"][trip_id]["total"]["spent"],
+                         appcode.get_budget_summary(trip_id)["total"]["spent"])
+        self.assertEqual(dashboard["settlement_count"], len(appcode.get_balances(trip_id)["settlements"]))
+        status, outsider_dashboard = await self.request("GET", "/api/trips?summary=1", token=outsider)
+        self.assertEqual(status, 200)
+        self.assertEqual(outsider_dashboard, {"trips": [], "summaries": {}, "settlement_count": 0})
 
     async def test_stale_write_and_currency_rounding(self):
         trip = appcode.create_trip("Rounding", ["A", "B", "C"], "USD")["trip_id"]

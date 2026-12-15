@@ -3,7 +3,7 @@ name = "trip-expense-splitter-mcp"
 version = "0.1.0"
 description = "A local MCP server for tracking shared trip expenses and settlements."
 requires-python = ">=3.11"
-dependencies = ["mcp>=2.0,<3", "uvicorn>=0.30", "starlette>=0.46", "psycopg[binary]>=3.2,<4", "redis>=5,<7"]
+dependencies = ["mcp>=2.0,<3", "uvicorn>=0.30", "starlette>=0.46", "psycopg[binary,pool]>=3.2,<4", "redis>=5,<7"]
 
 [project.scripts]
 trip-expense-splitter = "expense_splitter.server:main"

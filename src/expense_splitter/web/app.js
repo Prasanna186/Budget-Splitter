@@ -175,6 +175,7 @@
     if (options.method && options.method !== "GET") throw new Error("Preview mode is read-only.");
     if (path === "/api/about") return { app_name: "Budget Splitter", tagline: "Good trips, clear tabs.", description: "A calmer way to plan trips, track shared costs, and settle up together.", founder_name: "", founder_title: "", founder_bio: "", github_url: "", contact_email: "" };
     if (path === "/api/trips") return [{ trip_id: demoTripId, name: "Kyoto with friends", currency: "INR", participants: ["Alice", "Ben", "Cara"], expense_count: demoExpenses.length }];
+    if (path === "/api/trips?summary=1") return { trips: demoApi("/api/trips", {}), summaries: { [demoTripId]: demoBudget }, settlement_count: 2 };
     if (path.endsWith("/expenses")) return demoExpenses;
     if (path.endsWith("/balances")) return { trip_id: demoTripId, trip_name: "Kyoto with friends", reporting_currency: "INR", balances: { Alice: "INR 5,240.00", Ben: "INR -4,940.00", Cara: "INR -300.00" }, settlements: [{ from: "Ben", to: "Alice", amount: "INR 4,940.00" }, { from: "Cara", to: "Alice", amount: "INR 300.00" }] };
     if (path.endsWith("/budget")) return demoBudget;
@@ -184,6 +185,7 @@
     if (path.endsWith("/recurring")) return [];
     if (path.endsWith("/membership")) return { role: "workspace_admin" };
     if (path.endsWith("/settings")) return { approval_required: false };
+    if (path.endsWith("/delivery-status")) return { email_configured: false, sms_configured: false };
     if (path.endsWith("/export.csv")) return { filename: "Kyoto-with-friends.csv", csv: "date,description,category,paid_by,amount,currency\n2026-12-01,Hotel - 3 nights,accommodation,Alice,12000.00,INR\n2026-12-02,Airport taxi,transport,Ben,1800.00,INR\n2026-12-03,Dinner in Gion,food,Cara,90.00,EUR\n" };
     throw new Error("This action is not available in the read-only preview.");
   }
@@ -479,26 +481,15 @@
     }
   }
   async function loadDashboard() {
-    const [trips, user, notifications] = await Promise.all([
-      api("/api/trips"), api("/api/auth/me").catch(() => null), api("/api/notifications").catch(() => []),
+    const [dashboard, user, notifications] = await Promise.all([
+      api("/api/trips?summary=1"), api("/api/auth/me").catch(() => null), api("/api/notifications").catch(() => []),
     ]);
     state.user = user;
     state.notifications = notifications;
     renderNotificationCount();
-    state.trips = trips;
-    state.tripSummaries = {};
-    let transferCount = 0;
-    await Promise.all(trips.map(async trip => {
-      try {
-        const [budget, balances] = await Promise.all([
-          api(`/api/trips/${encodeURIComponent(trip.trip_id)}/budget`),
-          api(`/api/trips/${encodeURIComponent(trip.trip_id)}/balances`),
-        ]);
-        state.tripSummaries[trip.trip_id] = budget;
-        transferCount += balances.settlements.length;
-      } catch (_) { /* One unavailable trip should not hide the rest of the workspace. */ }
-    }));
-    state.dashboardSettlementCount = transferCount;
+    state.trips = dashboard.trips;
+    state.tripSummaries = dashboard.summaries;
+    state.dashboardSettlementCount = dashboard.settlement_count;
     renderDashboard();
     setConnection(true);
     updateOfflineBanner();
@@ -793,19 +784,39 @@
       if (panel) $$(`form button, form input, form select, [data-add-expense]`, panel).forEach(control => { control.disabled = true; });
     }
   }
-  async function loadTripDetails() {
+  async function loadTripTab(id, tab, role) {
+    const resources = {
+      expenses: [["tripSettings", "settings"]],
+      settlements: [["settlements", "settlements"], ["deliveryStatus", "delivery-status"],
+        ...(role === "owner" ? [["contacts", "contacts"]] : [])],
+      plans: [["itinerary", "itinerary"], ["personBudgets", "person-budgets"], ["recurring", "recurring"]],
+      activity: [["comments", "comments"], ["activity", "activity"]],
+    }[tab] || [];
+    const values = await Promise.all(resources.map(([, path]) => api(`/api/trips/${id}/${path}`)));
+    if (state.trip && encodeURIComponent(state.trip.trip_id) === id && state.tab === tab) {
+      resources.forEach(([key], index) => { state[key] = values[index]; });
+    }
+  }
+  async function selectTripTab(tab) {
+    if (!state.trip) return;
+    state.tab = tab;
     const id = encodeURIComponent(state.trip.trip_id);
-    state.tripRole = await api(`/api/trips/${id}/membership`);
-    [state.expenses, state.balances, state.budget, state.settlements, state.itinerary, state.comments, state.personBudgets, state.activity, state.recurring, state.tripSettings, state.deliveryStatus] = await Promise.all([
-      api(`/api/trips/${id}/expenses`), api(`/api/trips/${id}/balances`),
-      api(`/api/trips/${id}/budget`), api(`/api/trips/${id}/settlements`),
-      api(`/api/trips/${id}/itinerary`), api(`/api/trips/${id}/comments`),
-      api(`/api/trips/${id}/person-budgets`), api(`/api/trips/${id}/activity`),
-      api(`/api/trips/${id}/recurring`),
-      api(`/api/trips/${id}/settings`),
-      api(`/api/trips/${id}/delivery-status`),
+    try {
+      await loadTripTab(id, tab, state.tripRole?.role);
+      if (state.trip && encodeURIComponent(state.trip.trip_id) === id && state.tab === tab) renderTab();
+    } catch (error) { showToast(error.message, true); }
+  }
+  async function loadTripDetails() {
+    if (!state.trip) return;
+    const id = encodeURIComponent(state.trip.trip_id);
+    const [role, expenses, balances, budget] = await Promise.all([
+      api(`/api/trips/${id}/membership`), api(`/api/trips/${id}/expenses`),
+      api(`/api/trips/${id}/balances`), api(`/api/trips/${id}/budget`),
     ]);
-    state.contacts = state.tripRole?.role === "owner" ? await api(`/api/trips/${id}/contacts`) : [];
+    if (!state.trip || encodeURIComponent(state.trip.trip_id) !== id) return;
+    [state.tripRole, state.expenses, state.balances, state.budget] = [role, expenses, balances, budget];
+    await loadTripTab(id, state.tab, role?.role);
+    if (!state.trip || encodeURIComponent(state.trip.trip_id) !== id) return;
     $("#expense-count").textContent = state.expenses.length;
     $("#trip-name-heading").textContent = state.trip.name;
     $("#trip-meta").textContent = `${state.trip.participants.join(" · ")}  ·  ${state.trip.currency} reporting currency`;
@@ -1308,10 +1319,10 @@
   $("#back-to-trips").addEventListener("click", returnDashboard);
   $("#refresh-button").addEventListener("click", refreshCurrent);
   $("#nav-trips").addEventListener("click", returnDashboard);
-  $$(".tab").forEach(tab => tab.addEventListener("click", () => { state.tab = tab.dataset.tab; renderTab(); }));
+  $$(".tab").forEach(tab => tab.addEventListener("click", () => { void selectTripTab(tab.dataset.tab); }));
   $("#trip-view").addEventListener("click", event => {
     const target = event.target.closest("[data-goto]");
-    if (target) { state.tab = target.dataset.goto; renderTab(); }
+    if (target) { void selectTripTab(target.dataset.goto); }
     if (event.target.closest("[data-add-expense]")) showExpenseDialog();
   });
   if (accountAction) {
@@ -1327,12 +1338,15 @@
     loadDashboard().catch(error => showToast(error.message, true));
   } else if (!state.token) { showAuthPage(); setAuthMode("login"); }
   else loadDashboard().then(acceptPendingInvite).catch(() => { state.token = ""; sessionStorage.removeItem("budget_splitter_token"); showAuthPage("Your session could not be restored. Please sign in again."); });
+  let refreshingTrip = false;
   setInterval(() => {
-    if (state.trip && document.visibilityState === "visible" && !$("dialog[open]")) {
+    if (!refreshingTrip && state.trip && document.visibilityState === "visible" && !$("dialog[open]") &&
+        !document.activeElement?.matches("input, textarea, select")) {
+      refreshingTrip = true;
       loadTripDetails().then(async () => {
         state.notifications = await api("/api/notifications").catch(() => state.notifications);
         renderNotificationCount();
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => { refreshingTrip = false; });
     }
-  }, 20_000);
+  }, 60_000);
 })();
