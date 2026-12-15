@@ -25,6 +25,7 @@
   if (accountAction) history.replaceState(null, "", location.pathname + location.search);
   const categories = ["food", "accommodation", "transport", "activities", "groceries", "shopping", "other"];
   const outboxKey = "budget_splitter_offline_expenses";
+  let offlineSyncRunning = false;
   const categoryNames = { food: "Food & dining", accommodation: "Accommodation", transport: "Transport", activities: "Activities", groceries: "Groceries", shopping: "Shopping", other: "Other" };
   const icons = ["✈", "☼", "⌂", "↗", "◒", "♧"];
   let currencyOptions = [];
@@ -96,22 +97,52 @@
   function pendingExpenses() {
     try { return JSON.parse(localStorage.getItem(outboxKey) || "[]"); } catch { return []; }
   }
-  async function syncOfflineExpenses() {
+  function updateOfflineBanner() {
+    const owner = state.user?.id;
     const queue = pendingExpenses();
-    if (!queue.length || !state.token) return;
-    const remaining = [];
-    for (const item of queue) {
-      try { await api(`/api/trips/${encodeURIComponent(item.trip_id)}/expenses`, { method: "POST", body: JSON.stringify(item.body) }); }
-      catch { remaining.push(item); }
-    }
-    localStorage.setItem(outboxKey, JSON.stringify(remaining));
-    if (remaining.length !== queue.length) {
-      showToast(`${queue.length - remaining.length} offline expense${queue.length - remaining.length === 1 ? "" : "s"} synced.`);
-      if (state.trip && queue.some(item => item.trip_id === state.trip.trip_id)) await loadTripDetails();
+    const mine = owner ? queue.filter(item => item.owner_id === owner) : [];
+    const legacy = owner ? queue.filter(item => !item.owner_id && state.trips.some(trip => trip.trip_id === item.trip_id)) : [];
+    const banner = $("#offline-outbox");
+    banner.classList.toggle("hidden", !mine.length && !legacy.length);
+    $("#offline-outbox-message").textContent = [
+      mine.length ? `${mine.length} expense(s) waiting to sync.` : "",
+      legacy.length ? `${legacy.length} older unassigned entry/entries for your trips.` : "",
+    ].filter(Boolean).join(" ");
+    $("#offline-retry").classList.toggle("hidden", !mine.length);
+    $("#offline-recover").classList.toggle("hidden", !legacy.length);
+  }
+  async function syncOfflineExpenses() {
+    const owner = state.user?.id, token = state.token;
+    if (!owner || !token || offlineSyncRunning || !navigator.onLine) return;
+    const queue = pendingExpenses().filter(item => item.owner_id === owner);
+    if (!queue.length) { updateOfflineBanner(); return; }
+    offlineSyncRunning = true;
+    const synced = new Set();
+    try {
+      for (const item of queue) {
+        if (state.user?.id !== owner || state.token !== token) break;
+        try {
+          await api(`/api/trips/${encodeURIComponent(item.trip_id)}/expenses`, {
+            method: "POST", body: JSON.stringify(item.body), headers: { Authorization: `Bearer ${token}` },
+          });
+          synced.add(item.queue_id);
+        } catch { /* Keep this entry for a later retry. */ }
+      }
+      const remaining = pendingExpenses().filter(item => item.owner_id !== owner || !synced.has(item.queue_id));
+      localStorage.setItem(outboxKey, JSON.stringify(remaining));
+      if (synced.size && state.user?.id === owner) {
+        showToast(`${synced.size} offline expense(s) synced.`);
+        if (state.trip && queue.some(item => synced.has(item.queue_id) && item.trip_id === state.trip.trip_id)) await loadTripDetails();
+      }
+    } finally {
+      offlineSyncRunning = false;
+      updateOfflineBanner();
+      if (state.user?.id && state.user.id !== owner) void syncOfflineExpenses();
     }
   }
   async function api(path, options = {}) {
     if (state.demo) return demoApi(path, options);
+    const requestToken = options.headers?.Authorization || (state.token ? `Bearer ${state.token}` : "");
     const response = await fetch(`${state.base.replace(/\/$/, "")}${path}`, {
       ...options,
       headers: { ...(options.body ? { "Content-Type": "application/json" } : {}),
@@ -120,7 +151,7 @@
     const type = response.headers.get("content-type") || "";
     const payload = type.includes("application/json") ? await response.json() : await response.text();
     if (!response.ok) {
-      if (response.status === 401) {
+      if (response.status === 401 && requestToken === `Bearer ${state.token}`) {
         state.token = "";
         sessionStorage.removeItem("budget_splitter_token");
         showAuthPage("Your session expired. Please sign in again.");
@@ -470,6 +501,8 @@
     state.dashboardSettlementCount = transferCount;
     renderDashboard();
     setConnection(true);
+    updateOfflineBanner();
+    if (navigator.onLine) void syncOfflineExpenses();
   }
   function moneyClass(value) { return amountValue(value) > 0 ? "positive" : amountValue(value) < 0 ? "negative" : ""; }
   function renderBalanceRows(balances) {
@@ -523,7 +556,7 @@
       <div style="margin-top:13px">${Object.entries(summary.categories || {}).slice(0, 4).map(([category, item]) => `<div class="budget-category-row"><div class="budget-category-head"><span>${escapeHtml(categoryNames[category] || category)}</span><span>${escapeHtml(item.spent)}${item.budget ? ` / ${escapeHtml(item.budget)}` : ""}</span></div></div>`).join("")}</div></div>`;
   }
   function renderExpenses() {
-    const queued = pendingExpenses().filter(item => item.trip_id === state.trip.trip_id);
+    const queued = state.user?.id ? pendingExpenses().filter(item => item.owner_id === state.user.id && item.trip_id === state.trip.trip_id) : [];
     $("#tab-expenses").innerHTML = `<article class="panel-card"><div class="panel-title-row"><div><h3>Expense ledger</h3><span class="subtle-label">${state.expenses.length} entries · amounts shown in their original currency</span></div><button class="button button-primary" data-add-expense>＋ Add expense</button></div>
       ${state.tripRole?.role === "owner" ? `<label class="approval-toggle"><input id="approval-required-toggle" type="checkbox" ${state.tripSettings.approval_required ? "checked" : ""}> Require every trip member to approve new expenses</label>` : ""}
       <div class="ledger-tools"><label class="search-box"><span>⌕</span><input id="expense-search" type="search" placeholder="Search expenses, people, categories" value="${escapeHtml(state.expenseQuery)}"></label><select id="expense-filter" aria-label="Filter by category"><option value="all">All categories</option>${categories.map(category => `<option value="${category}" ${state.expenseCategory === category ? "selected" : ""}>${escapeHtml(categoryNames[category])}</option>`).join("")}</select></div>
@@ -1040,8 +1073,9 @@
       if (!state.editing && queuedBody && (error instanceof TypeError || !navigator.onLine)) {
         try {
           if (queuedBody.receipt_base64?.length > 3_500_000) throw new Error("This receipt is too large to keep in the offline queue. Try again when connected.");
-          const queue = pendingExpenses(); queue.push({ queue_id: crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`, trip_id: state.trip.trip_id, body: queuedBody, queued_at: new Date().toISOString() });
-          localStorage.setItem(outboxKey, JSON.stringify(queue)); $("#expense-dialog").close(); showToast("Saved on this device. It will sync when you're online."); renderTab();
+          if (!state.user?.id) throw new Error("Sign in before saving an offline expense.");
+          const queue = pendingExpenses(); queue.push({ queue_id: crypto.randomUUID?.() || `${Date.now()}-${Math.random()}`, owner_id: state.user.id, trip_id: state.trip.trip_id, body: queuedBody, queued_at: new Date().toISOString() });
+          localStorage.setItem(outboxKey, JSON.stringify(queue)); updateOfflineBanner(); $("#expense-dialog").close(); showToast("Saved on this device. It will sync when you're online."); renderTab();
         } catch (storageError) { $("#expense-error").textContent = storageError.message || "This device is out of storage space. Stay connected and try again."; }
       } else $("#expense-error").textContent = error.message;
     }
@@ -1148,6 +1182,16 @@
   try { savedTheme = localStorage.getItem(themeStorageKey) || "postcard"; } catch { /* Use the default theme for this page. */ }
   applyTheme(savedTheme, false);
   window.addEventListener("online", syncOfflineExpenses);
+  $("#offline-retry").addEventListener("click", syncOfflineExpenses);
+  $("#offline-recover").addEventListener("click", () => {
+    const owner = state.user?.id;
+    if (!owner || !confirm("Assign older offline entries for your accessible trips to this account? Continue only if you created those entries.")) return;
+    const queue = pendingExpenses().map(item => !item.owner_id && state.trips.some(trip => trip.trip_id === item.trip_id)
+      ? { ...item, owner_id: owner } : item);
+    localStorage.setItem(outboxKey, JSON.stringify(queue));
+    updateOfflineBanner();
+    void syncOfflineExpenses();
+  });
   if ("serviceWorker" in navigator && !state.demo) navigator.serviceWorker.register("/sw.js").catch(() => {});
   applyCurrencyOptions(fallbackCurrencies);
   loadCurrencyOptions().catch(() => {});
@@ -1231,7 +1275,7 @@
         password: data.get("password"), confirmation: data.get("confirmation"),
         delete_owned_trips: data.get("delete_owned_trips") === "on"
       }) });
-      localStorage.removeItem(outboxKey);
+      localStorage.setItem(outboxKey, JSON.stringify(pendingExpenses().filter(item => item.owner_id !== state.user?.id)));
       form.reset();
       $("#delete-account-dialog").close();
       await signOut();
@@ -1283,7 +1327,6 @@
     loadDashboard().catch(error => showToast(error.message, true));
   } else if (!state.token) { showAuthPage(); setAuthMode("login"); }
   else loadDashboard().then(acceptPendingInvite).catch(() => { state.token = ""; sessionStorage.removeItem("budget_splitter_token"); showAuthPage("Your session could not be restored. Please sign in again."); });
-  if (navigator.onLine) setTimeout(syncOfflineExpenses, 1500);
   setInterval(() => {
     if (state.trip && document.visibilityState === "visible" && !$("dialog[open]")) {
       loadTripDetails().then(async () => {

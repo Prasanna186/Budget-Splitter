@@ -1,4 +1,4 @@
-const CACHE_NAME = "trip-splitter-shell-v14";
+const CACHE_NAME = "trip-splitter-shell-v15";
 const SHELL = ["/", "/manifest.webmanifest", "/assets/app-icon.svg", "/assets/app-icon-192.png", "/assets/app-icon-512.png", "/assets/styles.css", "/assets/app.js"];
 
 self.addEventListener("install", event => {

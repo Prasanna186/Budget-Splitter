@@ -60,6 +60,12 @@
       <div class="demo-banner hidden" id="demo-banner"><span>✳</span><div><strong>Preview mode</strong><small>Sample trip data · changes are disabled and nothing is saved</small></div><span class="demo-banner-end">DESIGN PREVIEW</span></div>
 
       <section id="dashboard-view" class="page-view">
+        <div id="offline-outbox" class="pending-sync hidden" role="status">
+          <strong>Offline expenses</strong>
+          <span id="offline-outbox-message"></span>
+          <button class="text-button" id="offline-retry" type="button">Retry sync</button>
+          <button class="text-button hidden" id="offline-recover" type="button">Recover older entries</button>
+        </div>
         <div class="welcome-row dashboard-hero">
           <div class="hero-copy"><div class="eyebrow"><span class="eyebrow-star">✳</span> SPEND TOGETHER, STRESS LESS</div><h1>Make room for <span class="heading-accent">the good stuff.</span></h1><p class="page-subtitle">Your plans, shared expenses, and clear balances—all in one place.</p><div class="hero-actions"><button class="button button-primary" id="new-trip-button"><span class="button-plus">＋</span> Start a trip</button><button class="button button-secondary hidden" id="claim-trip-button">Link existing trip</button></div></div>
           <div class="hero-art" aria-hidden="true"><div class="hero-sun"></div><div class="hero-route"></div><div class="hero-ticket"><span class="ticket-kicker">NEXT ADVENTURE</span><strong>GO<br>TOGETHER</strong><span class="ticket-footer">✳ &nbsp; SPLIT THE DETAILS</span></div><div class="hero-stamp">✈</div><div class="hero-spark spark-one">✦</div><div class="hero-spark spark-two">✳</div><div class="hero-orbit"></div></div>

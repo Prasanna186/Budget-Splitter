@@ -60,6 +60,7 @@ _lock = threading.RLock()
 _db_initialized = False
 _auth_attempts: dict[str, list[float]] = {}
 _auth_attempts_lock = threading.Lock()
+_auth_last_sweep = 0.0
 _operational_queue: queue.Queue[tuple[str, str, int]] = queue.Queue(maxsize=200)
 _operational_worker_lock = threading.Lock()
 _operational_worker_started = False
@@ -1211,6 +1212,7 @@ class _BearerAuthMiddleware:
         self.rate_limit_redis = redis_async.from_url(redis_url, decode_responses=True) if redis_url else None
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        global _auth_last_sweep
         path = scope.get("path", "")
         protected = scope["type"] == "http" and (path == "/mcp" or path.startswith("/mcp/")
                                                     or path == "/api" or path.startswith("/api/"))
@@ -1245,11 +1247,20 @@ class _BearerAuthMiddleware:
                     return
             else:
                 with _auth_attempts_lock:
-                    recent = [stamp for stamp in _auth_attempts.get(key, []) if now - stamp < 300]
-                    limited = len(recent) >= 12
-                    if not limited:
-                        recent.append(now)
-                        _auth_attempts[key] = recent
+                    if now - _auth_last_sweep >= 60 or len(_auth_attempts) >= 10000 and now - _auth_last_sweep >= 5:
+                        expired = [entry for entry, stamps in _auth_attempts.items()
+                                   if not stamps or now - stamps[-1] >= 300]
+                        for entry in expired:
+                            del _auth_attempts[entry]
+                        _auth_last_sweep = now
+                    if key not in _auth_attempts and len(_auth_attempts) >= 10000:
+                        limited = True
+                    else:
+                        recent = [stamp for stamp in _auth_attempts.get(key, []) if now - stamp < 300]
+                        limited = len(recent) >= 12
+                        if not limited:
+                            recent.append(now)
+                            _auth_attempts[key] = recent
             if limited:
                 await self._reject(send, 429, "Too many authentication attempts. Try again in a few minutes.")
                 return
