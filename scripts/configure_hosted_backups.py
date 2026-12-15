@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import psycopg
 from psycopg import sql
@@ -32,6 +32,33 @@ def github(*args, secret=None):
     return result.stdout
 
 
+def read_owner_url():
+    for _ in range(3):
+        value = getpass.getpass("Paste the direct Neon owner connection URL (hidden): ").strip()
+        value = value.strip("\"'")
+        try:
+            parsed = urlsplit(value)
+            host = parsed.hostname or ""
+            if parsed.scheme not in {"postgres", "postgresql"}:
+                reason = "Copy the connection URI starting with postgresql://, without a psql command."
+            elif not host.endswith(".neon.tech"):
+                reason = "Use the connection URI from your Neon project."
+            elif "-pooler" in host:
+                reason = "Turn off connection pooling in Neon's Connect dialog and copy the URI again."
+            elif unquote(parsed.username or "") != "neondb_owner":
+                reason = "Select the neondb_owner role in Neon's Connect dialog."
+            elif parsed.path != "/neondb":
+                reason = "Select the neondb database in Neon's Connect dialog."
+            elif not parsed.password:
+                reason = "Copy the full connection URI including its password."
+            else:
+                return value, host
+        except ValueError:
+            reason = "The URI format is invalid. Copy it again from Neon's Connect dialog."
+        print(reason)
+    raise RuntimeError("No valid connection URI entered. No database changes were made.")
+
+
 def main():
     if not Path(GH).is_file() and not shutil.which(GH):
         raise RuntimeError("Install GitHub CLI and run gh auth login first.")
@@ -39,12 +66,7 @@ def main():
     if any(v["name"] == "ENABLE_DATABASE_BACKUPS" and v["value"].lower() == "true" for v in variables):
         raise RuntimeError("Backups are already enabled. Disable the workflow variable before rotating this role.")
 
-    admin_url = getpass.getpass("Paste the direct Neon owner connection URL (hidden): ").strip()
-    parsed = urlsplit(admin_url)
-    host = parsed.hostname or ""
-    if (parsed.scheme not in {"postgres", "postgresql"} or not host.endswith(".neon.tech")
-            or "-pooler" in host or parsed.username != "neondb_owner" or parsed.path != "/neondb"):
-        raise RuntimeError("Use the direct neondb_owner URL for the production Neon database.")
+    admin_url, host = read_owner_url()
     print("Target database host:", host)
     if input("Type BACKUP to continue: ").strip() != "BACKUP":
         raise RuntimeError("Cancelled.")
