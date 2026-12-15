@@ -1,5 +1,7 @@
 """Launch checks using a disposable SQLite database and a mock mail provider."""
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import tempfile
@@ -166,6 +168,41 @@ class LaunchChecks(unittest.IsolatedAsyncioTestCase):
         expense = loaded["expenses"][0]
         self.assertEqual(sum(expense["trip_shares_minor"].values()), expense["trip_amount_minor"])
         self.assertEqual(sum(appcode._calculate_balances(loaded).values()), 0)
+
+    async def test_operational_status(self):
+        self.assertEqual((await self.request("GET", "/statusz"))[0], 200)
+        for index in range(5):
+            appcode._store_operational_error(f"test-{index}", "api/trips", 500)
+        status, body = await self.request("GET", "/statusz")
+        self.assertEqual(status, 503)
+        self.assertEqual(body, {"status": "degraded"})
+
+    async def test_simultaneous_writes_reject_stale_snapshot(self):
+        trip = appcode.create_trip("Concurrent", ["A", "B"], "USD")["trip_id"]
+        snapshots = [appcode._load(trip), appcode._load(trip)]
+        barrier = threading.Barrier(2)
+
+        def write(index):
+            snapshots[index]["trips"][trip]["name"] = f"Writer {index}"
+            barrier.wait(timeout=10)
+            try:
+                appcode._save(snapshots[index])
+                return "saved"
+            except ValueError as exc:
+                self.assertIn("changed elsewhere", str(exc))
+                return "stale"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(write, range(2)))
+        self.assertCountEqual(results, ["saved", "stale"])
+
+    async def test_authentication_throttling(self):
+        for _ in range(12):
+            status, _ = await self.request("POST", "/api/auth/login",
+                                           {"email": "unknown@example.com", "password": "wrong-password"})
+            self.assertEqual(status, 400)
+        self.assertEqual((await self.request("POST", "/api/auth/login",
+                                              {"email": "unknown@example.com", "password": "wrong-password"}))[0], 429)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import sqlite3
@@ -59,6 +60,9 @@ _lock = threading.RLock()
 _db_initialized = False
 _auth_attempts: dict[str, list[float]] = {}
 _auth_attempts_lock = threading.Lock()
+_operational_queue: queue.Queue[tuple[str, str, int]] = queue.Queue(maxsize=200)
+_operational_worker_lock = threading.Lock()
+_operational_worker_started = False
 _IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 _MAX_RECEIPT_BYTES = 5 * 1024 * 1024
 _WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -382,6 +386,10 @@ def _initialize_database() -> None:
                 request_id TEXT PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
                 expense_id TEXT NOT NULL REFERENCES expenses(id) ON DELETE CASCADE, created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS operational_errors (
+                request_id TEXT PRIMARY KEY, area TEXT NOT NULL, status INTEGER NOT NULL, created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS operational_errors_date ON operational_errors(created_at);
         """)
         trip_count = connection.execute("SELECT COUNT(*) FROM trips").fetchone()[0]
         if not DATABASE_URL and trip_count == 0 and LEGACY_DATA_FILE.exists():
@@ -1300,6 +1308,37 @@ class _BearerAuthMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
+def _store_operational_error(request_id: str, area: str, status: int) -> None:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+    with _lock:
+        _initialize_database()
+        with _database_connection() as connection:
+            connection.execute("DELETE FROM operational_errors WHERE created_at < ?", (cutoff,))
+            connection.execute("INSERT INTO operational_errors(request_id,area,status,created_at) VALUES(?,?,?,?)",
+                               (request_id, area, status, _now()))
+
+
+def _queue_operational_error(request_id: str, area: str, status: int) -> None:
+    global _operational_worker_started
+    with _operational_worker_lock:
+        if not _operational_worker_started:
+            def worker():
+                while True:
+                    item = _operational_queue.get()
+                    try:
+                        _store_operational_error(*item)
+                    except Exception:
+                        logging.getLogger("uvicorn.error").error("Could not store operational error")
+                    finally:
+                        _operational_queue.task_done()
+            threading.Thread(target=worker, name="operational-errors", daemon=True).start()
+            _operational_worker_started = True
+    try:
+        _operational_queue.put_nowait((request_id, area, status))
+    except queue.Full:
+        logging.getLogger("uvicorn.error").error("Operational error queue is full")
+
+
 class _RequestLogMiddleware:
     """Log operational failures without query strings, credentials or request bodies."""
 
@@ -1337,6 +1376,8 @@ class _RequestLogMiddleware:
                 if area not in {"api/auth", "api/account", "api/trips", "api/admin", "api/invites",
                                 "api/notifications", "api/claimable-trips", "api/about", "healthz", "assets", "mcp"}:
                     area = "other"
+                if status >= 500 and scope.get("path") not in {"/healthz", "/statusz"}:
+                    _queue_operational_error(request_id, area, status)
                 self.logger.log(logging.ERROR if status >= 500 else logging.INFO, "request %s",
                                 json.dumps({"id": request_id, "method": scope.get("method"), "area": area,
                                             "status": status, "duration_ms": round((time.monotonic() - started) * 1000)}))
@@ -1888,6 +1929,24 @@ async def _healthz(request: Request) -> JSONResponse:
         return JSONResponse({"status": "unavailable", "database": "unavailable"}, status_code=503)
 
 
+async def _statusz(request: Request) -> JSONResponse:
+    """Public aggregate health for external monitoring, with no request details."""
+    try:
+        _initialize_database()
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=12)).isoformat(timespec="seconds")
+        with _database_connection() as connection:
+            expired = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+            connection.execute("DELETE FROM operational_errors WHERE created_at < ?", (expired,))
+            failures = connection.execute(
+                "SELECT COUNT(*) FROM operational_errors WHERE created_at >= ?", (cutoff,)
+            ).fetchone()[0]
+        if failures >= 5:
+            return JSONResponse({"status": "degraded"}, status_code=503)
+        return JSONResponse({"status": "ok"})
+    except Exception:
+        return JSONResponse({"status": "unavailable"}, status_code=503)
+
+
 async def _api_admin_backup(request: Request) -> FileResponse:
     _initialize_database()
     descriptor, filename = tempfile.mkstemp(prefix="trip-expense-backup-", suffix=".sqlite3")
@@ -2326,6 +2385,7 @@ def _web_routes() -> list[Any]:
     return [
         Route("/", _ui_index),
         Route("/healthz", _healthz, methods=["GET"]),
+        Route("/statusz", _statusz, methods=["GET"]),
         Route("/api/admin/database-backup", _api_admin_backup, methods=["GET"]),
         Route("/manifest.webmanifest", _ui_manifest),
         Route("/sw.js", _ui_service_worker),

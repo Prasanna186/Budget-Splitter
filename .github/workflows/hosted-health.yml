@@ -17,14 +17,17 @@ jobs:
         run: |
           python - <<'PY'
           import json, time, urllib.request
-          url = "https://budget-splitter-u92s.onrender.com/healthz"
+          base = "https://budget-splitter-u92s.onrender.com"
           for attempt in range(3):
               try:
-                  with urllib.request.urlopen(url, timeout=90) as response:
-                      result = json.load(response)
-                  if result.get("status") != "ok" or result.get("database") != "ok":
-                      raise RuntimeError("Health check reported an unhealthy service")
-                  print("Application and database are healthy.")
+                  for endpoint in ("/healthz", "/statusz"):
+                      with urllib.request.urlopen(base + endpoint, timeout=90) as response:
+                          result = json.load(response)
+                      if result.get("status") != "ok":
+                          raise RuntimeError("Health check reported an unhealthy service")
+                      if endpoint == "/healthz" and result.get("database") != "ok":
+                          raise RuntimeError("Database health check failed")
+                  print("Application, database and recent error rate are healthy.")
                   break
               except Exception:
                   if attempt == 2:
