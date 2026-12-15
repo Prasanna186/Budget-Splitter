@@ -183,3 +183,34 @@ body[data-theme] .recent-trips .search-box:focus-within{border-color:var(--shell
 .founder-story li::marker{color:var(--green)}
 .about-links a{overflow-wrap:anywhere;max-width:100%}
 .linkedin-mark{display:inline-grid;place-items:center;width:15px;height:15px;border-radius:3px;background:var(--green);color:var(--white);font:700 11px Arial,sans-serif}
+
+/* About uses the same accent palette as the sidebar for each travel theme. */
+body[data-theme] .about-card{
+  --about-tint:var(--shell-accent-soft);
+  --about-accent:var(--shell-accent);
+  display:flex;flex-direction:column;overflow:hidden;padding:0;
+  background:var(--white);color:var(--ink);border-color:var(--line)
+}
+body[data-theme] .about-content{min-height:0;overflow-y:auto;padding:0 24px 22px}
+body[data-theme] .about-card .modal-close{
+  position:absolute;top:14px;right:14px;z-index:5;
+  display:grid;place-items:center;width:36px;height:36px;padding:0;
+  background:var(--white);border:1px solid var(--line);color:var(--about-accent);
+  font:400 25px/1 Arial,sans-serif;cursor:pointer
+}
+body[data-theme] .about-card .modal-close:hover{background:var(--about-tint);border-color:var(--about-accent)}
+body[data-theme] .about-card .modal-close:focus-visible{outline:2px solid var(--about-accent);outline-offset:2px}
+body[data-theme] .about-cover{flex:none;margin:0 0 19px;padding-right:62px;background:linear-gradient(135deg,var(--about-tint),var(--white));border-color:var(--line)}
+body[data-theme] .about-cover .eyebrow,
+body[data-theme] .about-cover-orbit,body[data-theme] .about-cover-plane{color:var(--about-accent)}
+body[data-theme] .about-cover-orbit{right:65px}
+body[data-theme] .founder-card{background:var(--about-tint);border-color:var(--line)}
+body[data-theme] .founder-avatar{background:var(--white);color:var(--about-accent);border-color:var(--line)}
+body[data-theme] .founder-copy .eyebrow,body[data-theme] .founder-story li::marker{color:var(--about-accent)}
+body[data-theme] .about-links a{background:var(--white);color:var(--about-accent);border-color:var(--line)}
+body[data-theme] .about-links a:hover{background:var(--about-tint);border-color:var(--about-accent)}
+body[data-theme] .about-card .linkedin-mark{background:var(--about-accent);color:var(--white)}
+body[data-theme] .about-signoff{border-top:1px solid var(--line);padding-top:12px}
+body[data-theme] .profile-about-card{background:var(--shell-accent-soft);border-color:var(--line)}
+body[data-theme] .profile-about-icon,body[data-theme] .profile-about-arrow{color:var(--shell-accent)}
+@media(max-width:520px){body[data-theme] .about-content{padding:0 18px 19px}}
