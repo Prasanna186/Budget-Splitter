@@ -33,7 +33,7 @@ jobs:
         run: |
           node --check src/expense_splitter/web/app.js
           node --check src/expense_splitter/web/sw.js
-          node --test tests/offline-queue.test.cjs
+          node --test tests/*.test.cjs
       - name: Check SQLite
         run: python -m unittest discover -s tests -v
       - name: Check disposable PostgreSQL

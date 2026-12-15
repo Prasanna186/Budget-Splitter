@@ -262,3 +262,48 @@ body[data-theme] .profile-about-icon,body[data-theme] .profile-about-arrow{color
   .topbar .breadcrumb{min-width:0;overflow:hidden;white-space:nowrap}
   .topbar .top-actions{margin-left:auto;flex-shrink:0}
 }
+
+/* Keep long trip names inside the space available beside the header controls. */
+.topbar{gap:16px;min-width:0}
+.topbar .breadcrumb{flex:1 1 0;min-width:0;overflow:hidden}
+.topbar .breadcrumb>span{flex-shrink:0}
+.topbar #crumb-current{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.topbar .top-actions{flex:0 0 auto;margin-left:auto}
+.trip-title-row,.trip-heading,.trip-heading>div:last-child{min-width:0}
+.trip-heading{flex:1 1 260px;max-width:100%}
+.trip-heading .trip-emoji{flex-shrink:0}
+.trip-heading>div:last-child{flex:1}
+.trip-heading h1,.trip-heading .page-subtitle{overflow-wrap:anywhere}
+.trip-title-row .trip-actions{flex-wrap:wrap;max-width:100%}
+.expense-date-field{min-width:0;margin:13px 0;color:var(--ink)}
+.expense-date-label{display:block;font-size:10px;font-weight:700}
+.expense-date-trigger{display:flex;align-items:center;gap:8px;width:100%;margin-top:6px;padding:11px 12px;
+  border:1px solid var(--line);border-radius:9px;background:var(--white);color:var(--ink);text-align:left}
+.expense-date-trigger svg{width:18px;height:18px;flex-shrink:0;fill:none;stroke:var(--shell-accent, var(--green));stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.expense-date-day{font-size:12px;font-weight:600;line-height:1.4}
+.expense-date-field.calendar-open{grid-column:1/-1}
+.expense-date-trigger[aria-expanded="true"]{border-color:var(--shell-accent,var(--green))}
+.expense-calendar[hidden],.expense-date-field input[hidden]{display:none!important}
+.expense-calendar{margin-top:8px;padding:14px;border:1px solid var(--line);border-radius:14px;
+  background:var(--white);color:var(--ink);box-shadow:var(--shadow)}
+.calendar-heading,.calendar-footer{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.calendar-heading strong{font-size:15px;text-align:center}
+.expense-calendar button{border:1px solid transparent;background:transparent;color:var(--ink);border-radius:9px}
+.calendar-heading button{width:36px;height:36px;font-size:23px;line-height:1;background:var(--shell-accent-soft,var(--green-soft));color:var(--shell-accent,var(--green))}
+.calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px;text-align:center}
+#calendar-weekdays{margin:12px 0 5px;color:var(--muted);font-size:10px;font-weight:700}
+#calendar-weekdays span{overflow:hidden;text-overflow:ellipsis}
+.calendar-days button{min-width:0;min-height:36px;font-size:13px;font-weight:600}
+.expense-calendar button:hover{background:var(--shell-accent-soft,var(--green-soft))}
+.calendar-days button[aria-current="date"]{border-color:var(--shell-accent,var(--green))}
+.calendar-days button[aria-pressed="true"],.calendar-days button[aria-pressed="true"]:hover{
+  background:var(--shell-accent,var(--green));color:var(--paper);border-color:var(--shell-accent,var(--green))}
+.expense-date-trigger:focus-visible,.expense-calendar button:focus-visible{outline:2px solid var(--shell-accent,var(--green));outline-offset:2px}
+.calendar-footer{border-top:1px solid var(--line);margin-top:10px;padding-top:8px}
+.calendar-footer button{padding:7px 10px;color:var(--shell-accent,var(--green));font-size:12px;font-weight:700}
+@media(max-width:1100px){.trip-heading{flex-basis:auto;width:100%}}
+@media(max-width:540px){
+  .topbar{gap:8px}
+  .topbar .breadcrumb>span{display:none}
+  .topbar .mobile-menu-toggle{margin-right:0}
+}

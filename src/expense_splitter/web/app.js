@@ -86,6 +86,111 @@
     if (!value) return "";
     return new Date(`${value}T12:00:00`).toLocaleDateString(undefined, { month: "short", day: "numeric" });
   }
+  function localDateValue(date = new Date()) {
+    const pad = value => String(value).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+  function formatExpenseDate(value) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) return "";
+    const date = new Date(`${value}T12:00:00`);
+    if (Number.isNaN(date.getTime()) || localDateValue(date) !== value) return "";
+    return date.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+  }
+  function updateExpenseDateDay() {
+    $("#expense-date-day").textContent = formatExpenseDate($("#expense-date").value) || "Choose a date";
+  }
+  let calendarMonth = null;
+  let calendarFocus = null;
+  function calendarDate(value) {
+    return formatExpenseDate(value) ? new Date(`${value}T12:00:00`) : null;
+  }
+  function closeExpenseCalendar(returnFocus = false) {
+    $("#expense-calendar").hidden = true;
+    $("#expense-date-field").classList.remove("calendar-open");
+    $("#expense-date-trigger").setAttribute("aria-expanded", "false");
+    if (returnFocus) $("#expense-date-trigger").focus();
+  }
+  function renderExpenseCalendar(focusDay = false) {
+    if (!calendarMonth || !calendarFocus) return;
+    const year = calendarMonth.getFullYear(), month = calendarMonth.getMonth();
+    $("#calendar-month").textContent = calendarMonth.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+    const weekdays = $("#calendar-weekdays");
+    weekdays.replaceChildren();
+    for (let i = 0; i < 7; i++) {
+      const label = document.createElement("span");
+      label.textContent = new Date(2024, 0, 1 + i, 12).toLocaleDateString(undefined, { weekday: "short" });
+      weekdays.append(label);
+    }
+    const days = $("#calendar-days");
+    days.replaceChildren();
+    const offset = (new Date(year, month, 1, 12).getDay() + 6) % 7;
+    const count = new Date(year, month + 1, 0, 12).getDate();
+    const selected = $("#expense-date").value, today = localDateValue();
+    for (let i = 0; i < offset; i++) {
+      const spacer = document.createElement("span");
+      spacer.setAttribute("aria-hidden", "true");
+      days.append(spacer);
+    }
+    for (let day = 1; day <= count; day++) {
+      const date = new Date(year, month, day, 12), value = localDateValue(date);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = String(day);
+      button.dataset.date = value;
+      button.setAttribute("aria-label", date.toLocaleDateString(undefined, { dateStyle: "full" }));
+      button.setAttribute("aria-pressed", String(value === selected));
+      if (value === today) button.setAttribute("aria-current", "date");
+      button.tabIndex = value === localDateValue(calendarFocus) ? 0 : -1;
+      button.addEventListener("click", () => chooseExpenseDate(value));
+      days.append(button);
+    }
+    if (focusDay) days.querySelector('[tabindex="0"]')?.focus();
+  }
+  function openExpenseCalendar() {
+    calendarFocus = calendarDate($("#expense-date").value) || calendarDate(localDateValue());
+    calendarMonth = new Date(calendarFocus.getFullYear(), calendarFocus.getMonth(), 1, 12);
+    $("#expense-calendar").hidden = false;
+    $("#expense-date-field").classList.add("calendar-open");
+    $("#expense-date-trigger").setAttribute("aria-expanded", "true");
+    renderExpenseCalendar(true);
+  }
+  function chooseExpenseDate(value) {
+    $("#expense-date").value = value;
+    updateExpenseDateDay();
+    closeExpenseCalendar(true);
+  }
+  function moveCalendarMonth(delta, focusDay = false) {
+    if (!calendarMonth || !calendarFocus) return;
+    const target = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + delta, 1, 12);
+    if (target.getFullYear() < 1000 || target.getFullYear() > 9999) return;
+    const last = new Date(target.getFullYear(), target.getMonth() + 1, 0, 12).getDate();
+    calendarFocus = new Date(target.getFullYear(), target.getMonth(), Math.min(calendarFocus.getDate(), last), 12);
+    calendarMonth = target;
+    renderExpenseCalendar(focusDay);
+  }
+  function handleCalendarKeys(event) {
+    if (event.key === "Escape") {
+      if ($("#expense-calendar").hidden) return;
+      event.preventDefault(); event.stopPropagation(); closeExpenseCalendar(true); return;
+    }
+    const button = event.target.closest("[data-date]");
+    if (!button) return;
+    const date = calendarDate(button.dataset.date);
+    if (!date) return;
+    if (event.key === "PageUp" || event.key === "PageDown") {
+      event.preventDefault(); calendarFocus = date;
+      moveCalendarMonth(event.key === "PageUp" ? -1 : 1, true); return;
+    }
+    const delta = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7,
+      Home: -((date.getDay() + 6) % 7), End: 6 - ((date.getDay() + 6) % 7) }[event.key];
+    if (delta === undefined) return;
+    event.preventDefault();
+    date.setDate(date.getDate() + delta);
+    if (date.getFullYear() < 1000 || date.getFullYear() > 9999) return;
+    calendarFocus = date;
+    calendarMonth = new Date(date.getFullYear(), date.getMonth(), 1, 12);
+    renderExpenseCalendar(true);
+  }
   function showToast(message, error = false) {
     const toast = $("#toast");
     toast.textContent = message;
@@ -529,13 +634,13 @@
     if (!expenses.length) return `<div class="empty-inline">No expenses yet. Add the first one to get started.</div>`;
     return expenses.map(expense => {
       if (table) return `<div class="expense-row table-row" data-search="${escapeHtml(`${expense.description} ${expense.paid_by} ${categoryNames[expense.category] || expense.category}`.toLowerCase())}" data-category="${escapeHtml(expense.category)}">
-        <div class="expense-main"><strong>${escapeHtml(expense.description)}</strong><span>${escapeHtml(expense.paid_by)} paid · ${escapeHtml(formatDate(expense.spent_on))}${expense.pending_approvals ? ` · ${expense.pending_approvals} approval${expense.pending_approvals === 1 ? "" : "s"} pending` : expense.flagged_approvals ? " · Flagged for review" : ""}</span></div>
+        <div class="expense-main"><strong>${escapeHtml(expense.description)}</strong><span>${escapeHtml(expense.paid_by)} paid · ${escapeHtml(formatExpenseDate(expense.spent_on))}${expense.pending_approvals ? ` · ${expense.pending_approvals} approval${expense.pending_approvals === 1 ? "" : "s"} pending` : expense.flagged_approvals ? " · Flagged for review" : ""}</span></div>
         <div class="table-cell"><span class="table-category">${escapeHtml(categoryNames[expense.category] || expense.category)}</span></div>
         <div class="table-cell"><strong>${escapeHtml(expense.amount)}</strong><br><span>${expense.amount !== expense.amount_in_trip_currency ? escapeHtml(expense.amount_in_trip_currency) : ""}</span></div>
         <div class="row-actions expense-actions-cell">${expense.approval_required && state.user?.id && !expense.approvals?.some(item => item.author === state.user.display_name && item.status === "approved") ? `<button class="icon-button" data-approval-action="approved" data-id="${escapeHtml(expense.expense_id)}" aria-label="Approve expense">✓</button><button class="icon-button" data-approval-action="flagged" data-id="${escapeHtml(expense.expense_id)}" aria-label="Flag expense">!</button>` : ""}${expense.has_receipt ? `<button class="icon-button" data-action="receipt" data-id="${escapeHtml(expense.expense_id)}" aria-label="View receipt">▧</button>` : ""}<button class="icon-button" data-action="edit" data-id="${escapeHtml(expense.expense_id)}" aria-label="Edit expense">✎</button><button class="icon-button" data-action="delete" data-id="${escapeHtml(expense.expense_id)}" aria-label="Delete expense">×</button></div>
       </div>`;
       return `<div class="expense-row"><div class="expense-symbol">${({ food: "⌁", accommodation: "⌂", transport: "↗", activities: "◒", groceries: "♧", shopping: "◌", other: "·" })[expense.category] || "·"}</div>
-        <div class="expense-main"><strong>${escapeHtml(expense.description)}</strong><span>${escapeHtml(expense.paid_by)} paid · ${escapeHtml(categoryNames[expense.category] || expense.category)} · ${escapeHtml(formatDate(expense.spent_on))}</span></div>
+        <div class="expense-main"><strong>${escapeHtml(expense.description)}</strong><span>${escapeHtml(expense.paid_by)} paid · ${escapeHtml(categoryNames[expense.category] || expense.category)} · ${escapeHtml(formatExpenseDate(expense.spent_on))}</span></div>
         <div class="expense-trailing">${escapeHtml(expense.amount_in_trip_currency)}<small>${expense.amount !== expense.amount_in_trip_currency ? escapeHtml(expense.amount) : ""}</small></div></div>`;
     }).join("");
   }
@@ -876,6 +981,7 @@
     $("#dashboard-view").classList.add("hidden");
     $("#trip-view").classList.remove("hidden");
     $("#crumb-current").textContent = state.trip.name;
+    $("#crumb-current").title = state.trip.name;
     try { await loadTripDetails(); }
     catch (error) {
       showTripLoadError($("#tab-overview"), error, () => openTrip(tripId));
@@ -888,6 +994,7 @@
     $("#trip-view").classList.add("hidden");
     $("#dashboard-view").classList.remove("hidden");
     $("#crumb-current").textContent = "My trips";
+    $("#crumb-current").removeAttribute("title");
     try { await loadDashboard(); } catch (error) { showToast(error.message, true); }
   }
   async function refreshCurrent() {
@@ -975,6 +1082,7 @@
     openExpenseDialog(null);
   }
   function openExpenseDialog(expense) {
+    closeExpenseCalendar();
     state.editing = expense || null;
     const editing = Boolean(expense);
     $("#expense-error").textContent = "";
@@ -985,7 +1093,8 @@
     $("#expense-currency").value = expense?.amount?.slice(0, 3) || state.trip.currency;
     $("#expense-payer").innerHTML = state.trip.participants.map(person => `<option value="${escapeHtml(person)}" ${expense?.paid_by === person ? "selected" : ""}>${escapeHtml(person)}</option>`).join("");
     $("#expense-category").value = expense?.category || "food";
-    $("#expense-date").value = expense?.spent_on || new Date().toISOString().slice(0, 10);
+    $("#expense-date").value = expense?.spent_on || localDateValue();
+    updateExpenseDateDay();
     const splitNames = expense ? Object.keys(expense.split) : state.trip.participants;
     const shareValues = Object.values(expense?.split || {}).map(amountValue);
     const isUnequal = shareValues.length > 1 && Math.max(...shareValues) - Math.min(...shareValues) > 0.0101;
@@ -1061,7 +1170,10 @@
         const dateMatch = text.match(/\b(20\d{2})[./-](\d{1,2})[./-](\d{1,2})\b/) || text.match(/\b(\d{1,2})[./-](\d{1,2})[./-](20\d{2})\b/);
         if (dateMatch) {
           const iso = dateMatch[1].length === 4 ? `${dateMatch[1]}-${dateMatch[2].padStart(2, "0")}-${dateMatch[3].padStart(2, "0")}` : `${dateMatch[3]}-${dateMatch[2].padStart(2, "0")}-${dateMatch[1].padStart(2, "0")}`;
-          if (!Number.isNaN(Date.parse(iso))) $("#expense-date").value = iso;
+          if (!Number.isNaN(Date.parse(iso))) {
+            $("#expense-date").value = iso;
+            updateExpenseDateDay();
+          }
         }
         showToast(total ? "Receipt scanned. Check the amount and details before saving." : "Receipt text scanned. Please check and enter the total.");
       } finally { await worker.terminate(); }
@@ -1076,6 +1188,7 @@
     $("#expense-error").textContent = "";
     let queuedBody = null;
     try {
+      if (!formatExpenseDate($("#expense-date").value)) throw new Error("Choose a valid expense date.");
       const selected = $$("#split-people [data-person]").filter(input => input.checked).map(input => input.dataset.person);
       if (!selected.length) throw new Error("Choose at least one person to split this expense.");
       const body = {
@@ -1352,6 +1465,20 @@
   $("#load-claim-trips").addEventListener("click", loadClaimableTrips);
   $("#claim-trip-form").addEventListener("submit", claimTrip);
   $("#expense-form").addEventListener("submit", saveExpense);
+  $("#expense-date").addEventListener("input", updateExpenseDateDay);
+  $("#expense-date").addEventListener("change", updateExpenseDateDay);
+  $("#expense-date-trigger").addEventListener("click", () => {
+    if ($("#expense-calendar").hidden) openExpenseCalendar();
+    else closeExpenseCalendar(true);
+  });
+  $("#calendar-prev").addEventListener("click", () => moveCalendarMonth(-1));
+  $("#calendar-next").addEventListener("click", () => moveCalendarMonth(1));
+  $("#calendar-today").addEventListener("click", () => chooseExpenseDate(localDateValue()));
+  $("#calendar-close").addEventListener("click", () => closeExpenseCalendar(true));
+  $("#expense-date-field").addEventListener("keydown", handleCalendarKeys);
+  document.addEventListener("pointerdown", event => {
+    if (!$("#expense-calendar").hidden && !$("#expense-date-field").contains(event.target)) closeExpenseCalendar();
+  });
   $("#expense-currency").addEventListener("input", () => updateExchangeRate());
   $("#expense-receipt").addEventListener("change", () => { if ($("#expense-receipt").files[0]) $("#remove-receipt").checked = false; });
   $("#scan-receipt").addEventListener("click", scanReceiptText);
