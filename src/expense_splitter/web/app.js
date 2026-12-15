@@ -274,14 +274,29 @@
       $("#founder-name").textContent = founderName;
       $("#founder-title").textContent = founderTitle;
       $("#founder-title").classList.toggle("hidden", !founderTitle);
-      $("#founder-avatar").textContent = founderName.slice(0, 1).toUpperCase() || "✦";
+      $("#founder-initial").textContent = founderName.slice(0, 1).toUpperCase() || "✦";
+      const photo = $("#founder-photo");
+      photo.classList.add("hidden");
+      photo.removeAttribute("src");
+      if (/^\/assets\/founder-photo\.(jpg|jpeg|png|webp)$/.test(info.founder_photo_url || "")) {
+        photo.onload = () => photo.classList.remove("hidden");
+        photo.onerror = () => photo.classList.add("hidden");
+        photo.src = info.founder_photo_url;
+      }
       $("#founder-bio").textContent = founderBio;
       $("#founder-bio").classList.toggle("hidden", !founderBio);
+      const story = founderName && Array.isArray(info.founder_story) ? info.founder_story : [];
+      $("#founder-story-lines").replaceChildren(...story.map(line => {
+        const item = document.createElement("li");
+        item.textContent = String(line);
+        return item;
+      }));
+      $("#founder-story").classList.toggle("hidden", !story.length);
       const links = [];
       const github = safeAboutUrl(info.github_url || "");
-      if (github) links.push(`<a href="${escapeHtml(github)}" target="_blank" rel="noopener noreferrer"><span aria-hidden="true">↗</span> GitHub</a>`);
+      if (github) links.push(`<a href="${escapeHtml(github)}" target="_blank" rel="noopener noreferrer"><span aria-hidden="true">↗</span> GitHub · ${escapeHtml(new URL(github).pathname.split("/").filter(Boolean).pop() || "Profile")}</a>`);
       const email = String(info.contact_email || "").trim();
-      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) links.push(`<a href="mailto:${encodeURIComponent(email)}"><span aria-hidden="true">✉</span> Contact</a>`);
+      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) links.push(`<a href="mailto:${encodeURIComponent(email)}"><span aria-hidden="true">✉</span> ${escapeHtml(email)}</a>`);
       $("#about-links").innerHTML = links.join("");
       $("#about-links").classList.toggle("hidden", !links.length);
       $("#about-dialog").showModal();

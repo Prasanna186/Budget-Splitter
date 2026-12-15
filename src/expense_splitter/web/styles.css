@@ -173,3 +173,12 @@ body[data-theme] .recent-trips .trip-emoji{background:var(--shell-accent-soft);c
 body[data-theme] .recent-trips .trip-card-spend,body[data-theme] .recent-trips .text-button{color:var(--shell-accent)}
 body[data-theme] .recent-trips .search-box:focus-within{border-color:var(--shell-accent);outline:2px solid var(--shell-accent-soft)}
 @media(max-width:760px){.sidebar{overflow:visible}.recent-trips .section-heading{gap:10px;flex-wrap:wrap}}
+
+.founder-avatar{width:64px;height:64px;flex:0 0 64px;overflow:hidden;border-radius:50%;position:relative}
+.founder-avatar img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.founder-story{margin-top:18px;color:var(--ink)}
+.founder-story h3{font:700 15px Manrope,sans-serif;margin:0 0 8px;color:var(--ink)}
+.founder-story ul{margin:0;padding-left:19px;color:var(--muted);font-size:12px;line-height:1.65}
+.founder-story li{padding-left:2px;margin:3px 0}
+.founder-story li::marker{color:var(--green)}
+.about-links a{overflow-wrap:anywhere;max-width:100%}
