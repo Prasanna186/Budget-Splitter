@@ -8,7 +8,7 @@
   <title>Budget Splitter</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/assets/app-icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/assets/styles.css?v=15">
+  <link rel="stylesheet" href="/assets/styles.css?v=16">
 </head>
 <body>
   <main id="auth-page" class="auth-page hidden" aria-labelledby="auth-title">
@@ -66,9 +66,11 @@
           <article class="metric-card"><div class="metric-top"><span class="metric-label">EXPENSES LOGGED</span><span class="metric-icon mint">↗</span></div><strong class="metric-value" id="metric-spend">—</strong><span class="metric-foot">Across all saved trips</span></article>
           <article class="metric-card"><div class="metric-top"><span class="metric-label">SUGGESTED TRANSFERS</span><span class="metric-icon peach">↔</span></div><strong class="metric-value" id="metric-settle">—</strong><span class="metric-foot">People who still need to settle</span></article>
         </div>
-        <div class="section-heading"><div><h2>Recent trips</h2><p>Your shared plans at a glance</p></div><div class="section-tools"><label class="search-box"><span>⌕</span><input id="trip-search" type="search" placeholder="Find a trip"></label><button class="text-button" id="refresh-button">↻ Refresh</button></div></div>
+        <section class="recent-trips" aria-labelledby="recent-trips-title">
+        <div class="section-heading"><div><h2 id="recent-trips-title">Recent trips</h2><p>Your shared plans at a glance</p></div><div class="section-tools"><label class="search-box"><span>⌕</span><input id="trip-search" type="search" placeholder="Find a trip"></label><button class="text-button" id="refresh-button">↻ Refresh</button></div></div>
         <div id="trip-grid" class="trip-grid"></div>
         <div id="empty-state" class="empty-state hidden"><div class="empty-illustration"><span>↗</span><i>·</i><b>＋</b></div><h3>Your next adventure starts here</h3><p>Create a trip, invite your friends, and keep every shared expense in one place.</p><button class="button button-primary" id="empty-create-button">Create your first trip <span>→</span></button></div>
+        </section>
       </section>
 
       <section id="trip-view" class="page-view hidden">
