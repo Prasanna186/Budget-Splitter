@@ -218,7 +218,7 @@ body[data-theme] .profile-about-icon,body[data-theme] .profile-about-arrow{color
 /* Lay out the original image directly at its crop size without a scaled layer. */
 .founder-card{gap:17px}
 .founder-avatar{
-  width:180px;height:220px;flex:0 0 180px;border-radius:12px;
+  width:132px;height:160px;flex:0 0 132px;border-radius:12px;
   text-decoration:none;overflow:hidden;position:relative
 }
 .founder-avatar[href]{cursor:zoom-in}
@@ -230,5 +230,5 @@ body[data-theme] .profile-about-icon,body[data-theme] .profile-about-arrow{color
 .founder-copy .founder-photo-hint{margin-top:7px;font-size:10px;color:var(--muted)}
 @media(max-width:400px){
   .founder-card{gap:11px;padding:10px}
-  .founder-avatar{width:140px;height:175px;flex-basis:140px}
+  .founder-avatar{width:100px;height:125px;flex-basis:100px}
 }
