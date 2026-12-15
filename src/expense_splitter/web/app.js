@@ -184,6 +184,8 @@
     if (path.endsWith("/person-budgets")) return {};
     if (path.endsWith("/recurring")) return [];
     if (path.endsWith("/membership")) return { role: "workspace_admin" };
+    if (path.endsWith("/workspace")) return { role: "workspace_admin", expenses: demoExpenses,
+      balances: demoApi(path.replace(/workspace$/, "balances"), {}), budget: demoBudget };
     if (path.endsWith("/settings")) return { approval_required: false };
     if (path.endsWith("/delivery-status")) return { email_configured: false, sms_configured: false };
     if (path.endsWith("/export.csv")) return { filename: "Kyoto-with-friends.csv", csv: "date,description,category,paid_by,amount,currency\n2026-12-01,Hotel - 3 nights,accommodation,Alice,12000.00,INR\n2026-12-02,Airport taxi,transport,Ben,1800.00,INR\n2026-12-03,Dinner in Gion,food,Cara,90.00,EUR\n" };
@@ -240,6 +242,7 @@
   }
   function showClaimTripDialog() {
     $("#claim-trip-error").textContent = ""; $("#claim-admin-token").value = "";
+    $("#join-invite-link").value = "";
     $("#claim-trip-select-wrap").classList.add("hidden"); $("#claim-person-wrap").classList.add("hidden"); $("#claim-trip-submit").classList.add("hidden");
     $("#claim-trip-dialog").showModal();
   }
@@ -271,6 +274,27 @@
       await api(`/api/trips/${encodeURIComponent(tripId)}/claim`, { method: "POST", headers: { "X-Workspace-Token": $("#claim-admin-token").value.trim() }, body: JSON.stringify({ participant_name: $("#claim-person-select").value }) });
       $("#claim-trip-dialog").close(); await loadDashboard(); await openTrip(tripId); showToast("Existing trip linked to your account.");
     } catch (error) { $("#claim-trip-error").textContent = error.message; }
+  }
+  async function joinTripByLink() {
+    const button = $("#join-invite-button");
+    const input = $("#join-invite-link").value.trim();
+    let token = input;
+    try {
+      if (/^https?:\/\//i.test(input)) {
+        const url = new URL(input);
+        if (url.origin !== location.origin) throw new Error("Use an invitation link from this Budget Splitter server.");
+        token = new URLSearchParams(url.hash.slice(1)).get("invite") || url.searchParams.get("invite") || "";
+      }
+      if (!/^[A-Za-z0-9_-]{20,128}$/.test(token)) throw new Error("Paste a valid trip invitation link or code.");
+      button.disabled = true;
+      $("#claim-trip-error").textContent = "";
+      const joined = await api("/api/invites/accept", { method: "POST", body: JSON.stringify({ token }) });
+      $("#claim-trip-dialog").close();
+      await loadDashboard();
+      await openTrip(joined.trip_id);
+      showToast("Trip linked to your account.");
+    } catch (error) { $("#claim-trip-error").textContent = error.message; }
+    finally { button.disabled = false; }
   }
   async function authenticateAccount(operation) {
     const button = $("#auth-submit");
@@ -801,21 +825,42 @@
     if (!state.trip) return;
     state.tab = tab;
     const id = encodeURIComponent(state.trip.trip_id);
+    const panel = $("#tab-" + tab);
+    $$(".tab").forEach(item => item.classList.toggle("active", item.dataset.tab === tab));
+    $$(".tab-panel").forEach(item => item.classList.toggle("hidden", item !== panel));
+    if (panel) panel.textContent = "Loading…";
     try {
       await loadTripTab(id, tab, state.tripRole?.role);
       if (state.trip && encodeURIComponent(state.trip.trip_id) === id && state.tab === tab) renderTab();
-    } catch (error) { showToast(error.message, true); }
+    } catch (error) {
+      if (state.trip && encodeURIComponent(state.trip.trip_id) === id && state.tab === tab) {
+        showTripLoadError(panel, error, () => selectTripTab(tab));
+      }
+    }
+  }
+  function showTripLoadError(panel, error, retry) {
+    if (!panel) return;
+    panel.replaceChildren();
+    const message = document.createElement("p");
+    message.textContent = error.message || "Could not load this trip.";
+    const button = document.createElement("button");
+    button.className = "button button-secondary";
+    button.textContent = "Try again";
+    button.addEventListener("click", retry);
+    panel.append(message, button);
   }
   async function loadTripDetails() {
     if (!state.trip) return;
     const id = encodeURIComponent(state.trip.trip_id);
-    const [role, expenses, balances, budget] = await Promise.all([
-      api(`/api/trips/${id}/membership`), api(`/api/trips/${id}/expenses`),
-      api(`/api/trips/${id}/balances`), api(`/api/trips/${id}/budget`),
-    ]);
+    const workspace = await api(`/api/trips/${id}/workspace`);
     if (!state.trip || encodeURIComponent(state.trip.trip_id) !== id) return;
-    [state.tripRole, state.expenses, state.balances, state.budget] = [role, expenses, balances, budget];
-    await loadTripTab(id, state.tab, role?.role);
+    state.tripRole = { role: workspace.role };
+    [state.expenses, state.balances, state.budget] = [workspace.expenses, workspace.balances, workspace.budget];
+    try { await loadTripTab(id, state.tab, workspace.role); }
+    catch (error) {
+      showTripLoadError($("#tab-" + state.tab), error, () => selectTripTab(state.tab));
+      throw error;
+    }
     if (!state.trip || encodeURIComponent(state.trip.trip_id) !== id) return;
     $("#expense-count").textContent = state.expenses.length;
     $("#trip-name-heading").textContent = state.trip.name;
@@ -832,7 +877,10 @@
     $("#trip-view").classList.remove("hidden");
     $("#crumb-current").textContent = state.trip.name;
     try { await loadTripDetails(); }
-    catch (error) { showToast(error.message, true); }
+    catch (error) {
+      showTripLoadError($("#tab-overview"), error, () => openTrip(tripId));
+      showToast(error.message, true);
+    }
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
   async function returnDashboard() {
@@ -1300,6 +1348,7 @@
   $("#notifications-button").addEventListener("click", showNotifications);
   $("#notifications-close").addEventListener("click", () => $("#notifications-dialog").close());
   $("#claim-trip-button").addEventListener("click", showClaimTripDialog);
+  $("#join-invite-button").addEventListener("click", joinTripByLink);
   $("#load-claim-trips").addEventListener("click", loadClaimableTrips);
   $("#claim-trip-form").addEventListener("submit", claimTrip);
   $("#expense-form").addEventListener("submit", saveExpense);
@@ -1318,6 +1367,22 @@
   $("#print-button").addEventListener("click", printTripReport);
   $("#back-to-trips").addEventListener("click", returnDashboard);
   $("#refresh-button").addEventListener("click", refreshCurrent);
+  function setMobileNav(open, restoreFocus = false) {
+    $(".app-shell").classList.toggle("mobile-nav-open", open);
+    $("#mobile-menu-toggle").setAttribute("aria-expanded", String(open));
+    if (open) $("#mobile-nav-close").focus();
+    else if (restoreFocus) $("#mobile-menu-toggle").focus();
+  }
+  $("#mobile-menu-toggle").addEventListener("click", () => setMobileNav(true));
+  $("#mobile-nav-close").addEventListener("click", () => setMobileNav(false, true));
+  $("#mobile-nav-scrim").addEventListener("click", () => setMobileNav(false, true));
+  $("#app-sidebar").addEventListener("click", event => {
+    if (event.target.closest("button:not(.mobile-nav-close), a")) setMobileNav(false);
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && $(".app-shell").classList.contains("mobile-nav-open")) setMobileNav(false, true);
+  });
+  window.matchMedia("(min-width: 761px)").addEventListener("change", event => { if (event.matches) setMobileNav(false); });
   $("#nav-trips").addEventListener("click", returnDashboard);
   $$(".tab").forEach(tab => tab.addEventListener("click", () => { void selectTripTab(tab.dataset.tab); }));
   $("#trip-view").addEventListener("click", event => {

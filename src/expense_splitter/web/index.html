@@ -39,7 +39,9 @@
     </div></section>
   </main>
   <div class="app-shell">
-    <aside class="sidebar">
+    <button class="mobile-nav-scrim" id="mobile-nav-scrim" type="button" aria-label="Close navigation"></button>
+    <aside class="sidebar" id="app-sidebar">
+      <button class="mobile-nav-close" id="mobile-nav-close" type="button" aria-label="Close navigation">×</button>
       <a class="brand" href="#" aria-label="Budget Splitter home">
         <span class="brand-mark">B</span><span>budget<span class="brand-light">split</span></span>
       </a>
@@ -54,6 +56,7 @@
 
     <main class="main-content">
       <header class="topbar">
+        <button class="mobile-menu-toggle" id="mobile-menu-toggle" type="button" aria-label="Open navigation" aria-controls="app-sidebar" aria-expanded="false">☰</button>
         <div class="breadcrumb"><span>Workspace</span><span class="crumb-divider">/</span><strong id="crumb-current">My trips</strong></div>
         <div class="top-actions"><span class="today-label" id="today-label"></span><button class="theme-trigger" id="theme-button" type="button" aria-haspopup="dialog" aria-label="Choose app theme"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18h1.2a1.8 1.8 0 0 0 1.4-2.9 1.7 1.7 0 0 1 1.3-2.8H18a3 3 0 0 0 3-3c0-5.1-4-9.3-9-9.3Z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7.5" r="1"/><circle cx="15" cy="8" r="1"/><circle cx="17" cy="11.5" r="1"/></svg><span>Theme</span></button><button class="text-button notification-button" id="notifications-button">Notifications <span id="notification-count">0</span></button><button class="avatar" title="Profile" aria-label="Open profile" id="avatar-settings">P</button></div>
       </header>
@@ -124,7 +127,23 @@
 
   <dialog class="modal" id="notifications-dialog"><div class="modal-card"><button class="modal-close" id="notifications-close" aria-label="Close">×</button><div class="eyebrow">UPDATES FROM YOUR GROUPS</div><h2>Notifications</h2><div id="notification-list"></div></div></dialog>
 
-  <dialog class="modal" id="claim-trip-dialog"><form method="dialog" class="modal-card" id="claim-trip-form"><button class="modal-close" value="cancel" aria-label="Close">×</button><div class="modal-symbol green">↗</div><div class="eyebrow">MOVE AN EXISTING TRIP TO YOUR ACCOUNT</div><h2>Link a workspace trip</h2><p class="modal-copy">Use the workspace token to list trips you administer, then choose the participant name that belongs to you. Only trips not already claimed by an account can be linked.</p><label>Workspace admin token<input id="claim-admin-token" type="password" required autocomplete="off"></label><button type="button" class="button button-secondary button-wide" id="load-claim-trips">Load trips</button><label id="claim-trip-select-wrap" class="hidden">Trip<select id="claim-trip-select"></select></label><label id="claim-person-wrap" class="hidden">Your participant name<select id="claim-person-select"></select></label><div class="modal-error" id="claim-trip-error"></div><button id="claim-trip-submit" class="button button-primary button-wide hidden" value="default">Link this trip</button></form></dialog>
+  <dialog class="modal" id="claim-trip-dialog"><form method="dialog" class="modal-card" id="claim-trip-form">
+    <button class="modal-close" value="cancel" aria-label="Close">×</button>
+    <div class="modal-symbol green">↗</div><div class="eyebrow">YOUR TRIP WORKSPACE</div>
+    <h2>Link an existing trip</h2>
+    <p class="modal-copy">Ask the trip owner for an invitation link, then paste it below to join with your account.</p>
+    <label>Invitation link or code<input id="join-invite-link" type="text" autocomplete="off" placeholder="Paste invitation link"></label>
+    <button type="button" class="button button-primary button-wide" id="join-invite-button">Join trip</button>
+    <details class="legacy-claim"><summary>Link an unclaimed workspace trip as administrator</summary>
+      <p class="modal-copy">For older trips without an account owner. Requires the private workspace admin token.</p>
+      <label>Workspace admin token<input id="claim-admin-token" type="password" autocomplete="off"></label>
+      <button type="button" class="button button-secondary button-wide" id="load-claim-trips">Load trips</button>
+      <label id="claim-trip-select-wrap" class="hidden">Trip<select id="claim-trip-select"></select></label>
+      <label id="claim-person-wrap" class="hidden">Your participant name<select id="claim-person-select"></select></label>
+      <button id="claim-trip-submit" class="button button-secondary button-wide hidden" value="default">Link unclaimed trip</button>
+    </details>
+    <div class="modal-error" id="claim-trip-error" role="alert"></div>
+  </form></dialog>
 
   <dialog class="modal" id="trip-dialog">
     <form method="dialog" class="modal-card" id="trip-form">

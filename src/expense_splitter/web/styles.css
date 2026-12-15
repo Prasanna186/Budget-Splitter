@@ -238,3 +238,27 @@ body[data-theme] .profile-about-icon,body[data-theme] .profile-about-arrow{color
 #auth-status:not(:empty){color:var(--green);font-size:13px;line-height:1.5;padding:8px 0}
 .modal-card .delete-owned-label{display:flex;align-items:center;gap:9px}
 .modal-card .delete-owned-label input{width:auto;accent-color:var(--green)}
+
+.mobile-menu-toggle,.mobile-nav-close,.mobile-nav-scrim{display:none}
+.legacy-claim{margin-top:14px;color:var(--muted);font-size:13px}
+.legacy-claim summary{cursor:pointer;color:var(--green);font-weight:700}
+.legacy-claim .modal-copy{margin:10px 0}
+@media(max-width:760px){
+  .app-shell .sidebar{position:fixed;inset:0 auto 0 0;width:min(300px,86vw);height:100dvh;
+    padding:24px 18px 20px;display:flex;flex-direction:column;align-items:stretch;
+    border-right:1px solid var(--line);border-bottom:0;overflow-y:auto;z-index:101;
+    transform:translateX(-105%);visibility:hidden;transition:transform .2s ease,visibility .2s}
+  .app-shell.mobile-nav-open .sidebar{transform:translateX(0);visibility:visible}
+  .app-shell .sidebar .workspace-label,.app-shell .sidebar>.side-link,.app-shell .sidebar-bottom{display:block}
+  .app-shell .sidebar>.side-link{display:flex}
+  .app-shell .sidebar-bottom{margin-top:auto}
+  .app-shell .sidebar-bottom .profile-link{display:flex}
+  .mobile-menu-toggle,.mobile-nav-close{display:grid;place-items:center;border:1px solid var(--line);
+    background:var(--white);color:var(--green-dark);border-radius:10px;width:40px;height:40px;flex-shrink:0}
+  .mobile-menu-toggle{font-size:19px;margin-right:10px}
+  .mobile-nav-close{position:absolute;top:19px;right:16px;font-size:24px}
+  .mobile-nav-scrim{display:none;position:fixed;inset:0;border:0;background:rgba(25,34,29,.45);z-index:100}
+  .mobile-nav-open .mobile-nav-scrim{display:block}
+  .topbar .breadcrumb{min-width:0;overflow:hidden;white-space:nowrap}
+  .topbar .top-actions{margin-left:auto;flex-shrink:0}
+}

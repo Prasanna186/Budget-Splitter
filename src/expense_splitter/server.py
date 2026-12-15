@@ -34,6 +34,7 @@ from typing import Any
 
 from mcp.server import MCPServer
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.background import BackgroundTask
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
@@ -63,6 +64,7 @@ try:
 except ImportError:
     redis_async = None
 _lock = threading.RLock()
+_db_init_lock = threading.Lock()
 _db_initialized = False
 _auth_attempts: dict[str, list[float]] = {}
 _auth_attempts_lock = threading.Lock()
@@ -291,6 +293,14 @@ def _write_trip(connection: sqlite3.Connection, trip: dict[str, Any]) -> None:
 
 
 def _initialize_database() -> None:
+    if _db_initialized:
+        return
+    with _db_init_lock:
+        if not _db_initialized:
+            _initialize_database_once()
+
+
+def _initialize_database_once() -> None:
     global _db_initialized
     if _db_initialized:
         return
@@ -964,16 +974,20 @@ def get_budget_summary(trip_id: str) -> dict[str, Any]:
     """Compare trip and category budgets with current spending in the trip's reporting currency."""
     with _lock:
         trip = _trip(_load(trip_id, include_receipts=False), trip_id)
-        budget = trip.get("budget", {"total_minor": None, "categories_minor": {}})
-        by_category: dict[str, int] = {}
-        total_spent = 0
-        for expense in trip["expenses"]:
-            if not _is_expense_approved(trip, expense):
-                continue
-            amount_minor = expense["trip_amount_minor"]
-            total_spent += amount_minor
-            category = expense.get("category", "other")
-            by_category[category] = by_category.get(category, 0) + amount_minor
+        return _budget_summary(trip_id, trip)
+
+
+def _budget_summary(trip_id: str, trip: dict[str, Any]) -> dict[str, Any]:
+    budget = trip.get("budget", {"total_minor": None, "categories_minor": {}})
+    by_category: dict[str, int] = {}
+    total_spent = 0
+    for expense in trip["expenses"]:
+        if not _is_expense_approved(trip, expense):
+            continue
+        amount_minor = expense["trip_amount_minor"]
+        total_spent += amount_minor
+        category = expense.get("category", "other")
+        by_category[category] = by_category.get(category, 0) + amount_minor
 
     def budget_line(limit: int | None, spent: int) -> dict[str, Any]:
         return {"budget": None if limit is None else _money(limit, trip["currency"]),
@@ -993,7 +1007,7 @@ def get_budget_summary(trip_id: str) -> dict[str, Any]:
 def export_trip_csv(trip_id: str) -> dict[str, str | int]:
     """Export expenses as CSV text with original and converted amounts and split details."""
     with _lock:
-        trip = _trip(_load(trip_id), trip_id)
+        trip = _trip(_load(trip_id, include_receipts=False), trip_id)
         expenses = list(trip["expenses"])
         trip_name = trip["name"]
         reporting_currency = trip["currency"]
@@ -1070,7 +1084,7 @@ def record_settlement(trip_id: str, paid_by: str, paid_to: str,
 def list_settlements(trip_id: str) -> list[dict[str, Any]]:
     """List recorded reimbursements for a trip."""
     with _lock:
-        trip = _trip(_load(trip_id), trip_id)
+        trip = _trip(_load(trip_id, include_receipts=False), trip_id)
         return [{"settlement_id": payment["id"], "paid_by": payment["paid_by"],
                  "paid_to": payment["paid_to"], "amount": _money(payment["amount_minor"], trip["currency"]),
                  "note": payment.get("note", ""), "created_at": payment.get("created_at")}
@@ -1082,7 +1096,11 @@ def get_balances(trip_id: str) -> dict[str, Any]:
     """Calculate net balances in the trip's reporting currency and suggest repayments."""
     with _lock:
         trip = _trip(_load(trip_id, include_receipts=False), trip_id)
-        balances = _calculate_balances(trip)
+        return _balance_summary(trip_id, trip)
+
+
+def _balance_summary(trip_id: str, trip: dict[str, Any]) -> dict[str, Any]:
+    balances = _calculate_balances(trip)
 
     settlements = _suggested_settlements(balances, trip["currency"])
     return {"trip_id": trip_id, "trip_name": trip["name"], "reporting_currency": trip["currency"],
@@ -1350,7 +1368,7 @@ class _BearerAuthMiddleware:
         authorization = headers.get(b"authorization", b"")
         supplied = authorization.removeprefix(b"Bearer ").decode("utf-8", "ignore") if authorization.startswith(b"Bearer ") else ""
         is_admin = bool(supplied) and hmac.compare_digest(supplied.encode(), self.token)
-        user_id = None if is_admin else _session_user(supplied)
+        user_id = None if is_admin else await run_in_threadpool(_session_user, supplied)
         if not is_admin and not user_id:
             await self._reject(send, 401, "Sign in to continue.")
             return
@@ -1366,14 +1384,17 @@ class _BearerAuthMiddleware:
         match = None if path == "/api/trips/restore" or is_claim else re.match(r"^/api/trips/([^/]+)", path)
         if user_id and match:
             trip_id = match.group(1)
-            _initialize_database()
-            with _database_connection() as connection:
-                membership = connection.execute("SELECT role FROM trip_members WHERE trip_id=? AND user_id=?",
-                                                (trip_id, user_id)).fetchone()
+            def find_membership():
+                _initialize_database()
+                with _database_connection() as connection:
+                    return connection.execute("SELECT role FROM trip_members WHERE trip_id=? AND user_id=?",
+                                              (trip_id, user_id)).fetchone()
+            membership = await run_in_threadpool(find_membership)
             if not membership:
                 await self._reject(send, 403, "You do not have access to this trip.")
                 return
             role = membership["role"]
+            scope["state"]["trip_role"] = role
             method = scope.get("method", "GET").upper()
             if path.endswith(("/contacts", "/invites", "/backup", "/ownership")) and role != "owner":
                 await self._reject(send, 403, "Only the trip owner can access contacts, invitations, and backups.")
@@ -1669,7 +1690,7 @@ async def _api_invites(request: Request) -> JSONResponse:
         return _api_error(exc)
 
 
-async def _api_membership(request: Request) -> JSONResponse:
+def _api_membership(request: Request) -> JSONResponse:
     user_id = _request_user_id(request)
     if not user_id:
         return JSONResponse({"role": "workspace_admin"})
@@ -1741,7 +1762,7 @@ async def _api_claim_trip(request: Request) -> JSONResponse:
         return _api_error(exc)
 
 
-async def _api_claimable_trips(request: Request) -> JSONResponse:
+def _api_claimable_trips(request: Request) -> JSONResponse:
     if not request.scope.get("state", {}).get("is_workspace_admin"):
         return JSONResponse({"error": "Workspace admin token required"}, status_code=403)
     with _database_connection() as connection:
@@ -1807,7 +1828,7 @@ async def _api_comments(request: Request) -> JSONResponse:
         return _api_error(exc)
 
 
-async def _api_notifications(request: Request) -> JSONResponse:
+def _api_notifications(request: Request) -> JSONResponse:
     user_id = _request_user_id(request)
     if not user_id:
         return JSONResponse([])
@@ -1859,7 +1880,7 @@ async def _api_person_budgets(request: Request) -> JSONResponse:
             with _database_connection() as connection:
                 connection.execute("INSERT INTO person_budgets(trip_id,participant_name,amount_minor) VALUES(?,?,?) ON CONFLICT(trip_id,participant_name) DO UPDATE SET amount_minor=excluded.amount_minor", (trip_id, person, amount))
             _record_audit(trip_id, _request_user_id(request), "updated personal budget", details={"participant": person})
-        trip = _trip(_load(trip_id), trip_id)
+        trip = _trip(_load(trip_id, include_receipts=False), trip_id)
         spent = {person: 0 for person in trip["participants"]}
         for expense in trip["expenses"]:
             if not _is_expense_approved(trip, expense):
@@ -2009,7 +2030,7 @@ async def _ui_service_worker(request: Request) -> FileResponse:
     return FileResponse(_WEB_DIR / "sw.js", media_type="application/javascript")
 
 
-async def _healthz(request: Request) -> JSONResponse:
+def _healthz(request: Request) -> JSONResponse:
     try:
         _initialize_database()
         with _database_connection() as connection:
@@ -2019,7 +2040,7 @@ async def _healthz(request: Request) -> JSONResponse:
         return JSONResponse({"status": "unavailable", "database": "unavailable"}, status_code=503)
 
 
-async def _statusz(request: Request) -> JSONResponse:
+def _statusz(request: Request) -> JSONResponse:
     """Public aggregate health for external monitoring, with no request details."""
     try:
         _initialize_database()
@@ -2101,8 +2122,8 @@ def _validated_contact(email_value: Any, phone_value: Any, *, require_one: bool 
 async def _api_trips(request: Request) -> JSONResponse:
     if request.method == "GET":
         if request.query_params.get("summary") == "1":
-            return JSONResponse(_dashboard_summary(_request_user_id(request)))
-        return JSONResponse(list_trips(_request_user_id(request)))
+            return JSONResponse(await run_in_threadpool(_dashboard_summary, _request_user_id(request)))
+        return JSONResponse(await run_in_threadpool(list_trips, _request_user_id(request)))
     try:
         body = await request.json()
         participants = body["participants"]
@@ -2146,26 +2167,52 @@ async def _api_trips(request: Request) -> JSONResponse:
         return _api_error(exc)
 
 
+def _expense_list_with_approvals(trip_id: str, trip: dict[str, Any]) -> list[dict[str, Any]]:
+    expenses = [_expense_view(expense, trip) for expense in trip["expenses"]]
+    approvals_by_expense: dict[str, list[dict[str, Any]]] = {}
+    with _database_connection() as connection:
+        for row in connection.execute("""SELECT a.expense_id,u.display_name AS author,a.status,a.note
+                FROM expense_approvals a JOIN users u ON u.id=a.user_id
+                JOIN expenses e ON e.id=a.expense_id WHERE e.trip_id=?""", (trip_id,)):
+            approvals_by_expense.setdefault(row["expense_id"], []).append(
+                {"author": row["author"], "status": row["status"], "note": row["note"]})
+    for expense in expenses:
+        approvals = approvals_by_expense.get(expense["expense_id"], [])
+        expense["approval_required"] = trip.get("_approval_required", False)
+        expense["approvals"] = approvals
+        expense["pending_approvals"] = sum(row["status"] == "pending" for row in approvals)
+        expense["flagged_approvals"] = sum(row["status"] == "flagged" for row in approvals)
+    return expenses
+
+
+async def _api_trip_workspace(request: Request) -> JSONResponse:
+    trip_id = request.path_params["trip_id"]
+
+    def load_workspace():
+        with _lock:
+            trip = _trip(_load(trip_id, include_receipts=False), trip_id)
+            return {
+                "role": request.scope.get("state", {}).get("trip_role", "workspace_admin"),
+                "expenses": _expense_list_with_approvals(trip_id, trip),
+                "balances": _balance_summary(trip_id, trip),
+                "budget": _budget_summary(trip_id, trip),
+            }
+
+    try:
+        return JSONResponse(await run_in_threadpool(load_workspace))
+    except ValueError as exc:
+        return _api_error(exc)
+
+
 async def _api_expenses(request: Request) -> JSONResponse:
     trip_id = request.path_params["trip_id"]
     if request.method == "GET":
         try:
-            expenses = list_expenses(trip_id)
-            with _database_connection() as connection:
-                setting = connection.execute("SELECT approval_required,approval_since FROM trip_settings WHERE trip_id=?", (trip_id,)).fetchone()
-                approvals_by_expense: dict[str, list[dict[str, Any]]] = {}
-                for row in connection.execute("""SELECT a.expense_id,u.display_name AS author,a.status,a.note
-                        FROM expense_approvals a JOIN users u ON u.id=a.user_id
-                        JOIN expenses e ON e.id=a.expense_id WHERE e.trip_id=?""", (trip_id,)):
-                    approvals_by_expense.setdefault(row["expense_id"], []).append(
-                        {"author": row["author"], "status": row["status"], "note": row["note"]})
-                for expense in expenses:
-                    approvals = approvals_by_expense.get(expense["expense_id"], [])
-                    expense["approval_required"] = bool(setting["approval_required"]) if setting else False
-                    expense["approvals"] = approvals
-                    expense["pending_approvals"] = sum(row["status"] == "pending" for row in approvals)
-                    expense["flagged_approvals"] = sum(row["status"] == "flagged" for row in approvals)
-            return JSONResponse(expenses)
+            def load_expenses():
+                with _lock:
+                    trip = _trip(_load(trip_id, include_receipts=False), trip_id)
+                    return _expense_list_with_approvals(trip_id, trip)
+            return JSONResponse(await run_in_threadpool(load_expenses))
         except ValueError as exc:
             return _api_error(exc)
     try:
@@ -2180,7 +2227,7 @@ async def _api_expenses(request: Request) -> JSONResponse:
                 existing = next((item for item in list_expenses(trip_id) if item["expense_id"] == prior["expense_id"]), None)
                 if existing:
                     return JSONResponse(existing, status_code=200)
-        result = add_expense(trip_id=trip_id, client_request_id=request_id, **body)
+        result = await run_in_threadpool(add_expense, trip_id=trip_id, client_request_id=request_id, **body)
         with _database_connection() as connection:
             setting = connection.execute("SELECT approval_required FROM trip_settings WHERE trip_id=?", (trip_id,)).fetchone()
             if setting and setting["approval_required"]:
@@ -2267,7 +2314,7 @@ async def _api_receipt(request: Request) -> JSONResponse:
         return _api_error(exc)
 
 
-async def _api_balances(request: Request) -> JSONResponse:
+def _api_balances(request: Request) -> JSONResponse:
     try:
         return JSONResponse(get_balances(request.path_params["trip_id"]))
     except ValueError as exc:
@@ -2278,12 +2325,12 @@ async def _api_budget(request: Request) -> JSONResponse:
     trip_id = request.path_params["trip_id"]
     if request.method == "GET":
         try:
-            return JSONResponse(get_budget_summary(trip_id))
+            return JSONResponse(await run_in_threadpool(get_budget_summary, trip_id))
         except ValueError as exc:
             return _api_error(exc)
     try:
         body = await request.json()
-        result = set_trip_budget(trip_id, body.get("amount"), body.get("category", "total"))
+        result = await run_in_threadpool(set_trip_budget, trip_id, body.get("amount"), body.get("category", "total"))
         _record_audit(trip_id, _request_user_id(request), "updated budget", details={"category": body.get("category", "total")})
         return JSONResponse(result)
     except (ValueError, KeyError, TypeError) as exc:
@@ -2294,12 +2341,12 @@ async def _api_settlements(request: Request) -> JSONResponse:
     trip_id = request.path_params["trip_id"]
     if request.method == "GET":
         try:
-            return JSONResponse(list_settlements(trip_id))
+            return JSONResponse(await run_in_threadpool(list_settlements, trip_id))
         except ValueError as exc:
             return _api_error(exc)
     try:
         body = await request.json()
-        result = record_settlement(trip_id, **body)
+        result = await run_in_threadpool(record_settlement, trip_id, **body)
         _record_audit(trip_id, _request_user_id(request), "recorded repayment", result.get("settlement_id"), {"amount": result.get("amount")})
         _notify_trip(trip_id, _request_user_id(request), f"A repayment was recorded: {result.get('amount')}.")
         return JSONResponse(result, status_code=201)
@@ -2368,8 +2415,8 @@ def _deliver_sms(recipient: str, body: str) -> None:
 async def _api_trip_contacts(request: Request) -> JSONResponse:
     trip_id = request.path_params["trip_id"]
     try:
-        trip = _trip(_load(trip_id), trip_id)
         if request.method == "PUT":
+            trip = _trip(await run_in_threadpool(_load, trip_id, include_receipts=False), trip_id)
             body = await request.json()
             person = _participant(trip, str(body.get("participant_name", "")))
             email, phone = _validated_contact(body.get("email"), body.get("phone"))
@@ -2498,6 +2545,7 @@ def _web_routes() -> list[Any]:
         Route("/api/trips/restore", _api_restore_backup, methods=["POST"]),
         Route("/api/trips/{trip_id:str}/invites", _api_invites, methods=["GET", "POST"]),
         Route("/api/trips/{trip_id:str}/membership", _api_membership, methods=["GET"]),
+        Route("/api/trips/{trip_id:str}/workspace", _api_trip_workspace, methods=["GET"]),
         Route("/api/trips/{trip_id:str}/ownership", _api_ownership, methods=["GET", "POST"]),
         Route("/api/trips/{trip_id:str}/claim", _api_claim_trip, methods=["POST"]),
         Route("/api/trips/{trip_id:str}/comments", _api_comments, methods=["GET", "POST"]),

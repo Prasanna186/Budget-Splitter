@@ -57,13 +57,14 @@ class LaunchChecks(unittest.IsolatedAsyncioTestCase):
         self.app = Starlette(routes=appcode._web_routes())
         self.app.add_middleware(appcode._BearerAuthMiddleware, token="test-admin-token")
 
-    async def request(self, method, path, body=None, token=None):
+    async def request(self, method, path, body=None, token=None, extra_headers=()):
         parsed = urlsplit(path)
         path = parsed.path
         data = json.dumps(body or {}).encode()
         headers = [(b"host", b"example.com"), (b"content-type", b"application/json")]
         if token:
             headers.append((b"authorization", ("Bearer " + token).encode()))
+        headers.extend(extra_headers)
         scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
                  "method": method, "scheme": "https", "path": path, "raw_path": path.encode(),
                  "query_string": parsed.query.encode(), "headers": headers, "client": ("127.0.0.1", 1234),
@@ -161,9 +162,39 @@ class LaunchChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dashboard["summaries"][trip_id]["total"]["spent"],
                          appcode.get_budget_summary(trip_id)["total"]["spent"])
         self.assertEqual(dashboard["settlement_count"], len(appcode.get_balances(trip_id)["settlements"]))
+        status, workspace = await self.request("GET", base + "/workspace", token=viewer)
+        self.assertEqual(status, 200, workspace)
+        self.assertEqual(workspace["role"], "viewer")
+        self.assertEqual(workspace["expenses"], (await self.request("GET", base + "/expenses", token=viewer))[1])
+        self.assertEqual(workspace["budget"], appcode.get_budget_summary(trip_id))
+        self.assertEqual(workspace["balances"], appcode.get_balances(trip_id))
+        self.assertEqual((await self.request("GET", base + "/workspace", token=outsider))[0], 403)
         status, outsider_dashboard = await self.request("GET", "/api/trips?summary=1", token=outsider)
         self.assertEqual(status, 200)
         self.assertEqual(outsider_dashboard, {"trips": [], "summaries": {}, "settlement_count": 0})
+
+    async def test_link_existing_trip_and_invitation(self):
+        owner = await self.account("Owner")
+        friend = await self.account("Friend")
+        trip = appcode.create_trip("Legacy", ["Owner", "Friend"], "USD")["trip_id"]
+        with patch.dict(os.environ, {"EXPENSE_SPLITTER_TOKEN": "test-admin-token"}):
+            status, available = await self.request("GET", "/api/claimable-trips", token="test-admin-token")
+            self.assertEqual(status, 200, available)
+            self.assertIn(trip, [item["trip_id"] for item in available])
+            status, linked = await self.request("POST", f"/api/trips/{trip}/claim",
+                {"participant_name": "Owner"}, owner, [(b"x-workspace-token", b"test-admin-token")])
+            self.assertEqual(status, 200, linked)
+            self.assertEqual(linked["trip_id"], trip)
+            self.assertEqual((await self.request("POST", f"/api/trips/{trip}/claim",
+                {"participant_name": "Friend"}, friend, [(b"x-workspace-token", b"test-admin-token")]))[0], 400)
+        status, invite = await self.request("POST", f"/api/trips/{trip}/invites",
+                                           {"participant_name": "Friend", "role": "editor"}, owner)
+        self.assertEqual(status, 201, invite)
+        token = urlsplit(invite["invite_url"]).fragment.removeprefix("invite=")
+        status, joined = await self.request("POST", "/api/invites/accept", {"token": token}, friend)
+        self.assertEqual(status, 200, joined)
+        self.assertEqual(joined["trip_id"], trip)
+        self.assertEqual((await self.request("GET", f"/api/trips/{trip}/workspace", token=friend))[0], 200)
 
     async def test_stale_write_and_currency_rounding(self):
         trip = appcode.create_trip("Rounding", ["A", "B", "C"], "USD")["trip_id"]
