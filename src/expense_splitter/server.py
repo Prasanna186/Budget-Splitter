@@ -2574,6 +2574,26 @@ def _web_routes() -> list[Any]:
     ]
 
 
+class _DeploymentMaintenance:
+    """Temporary release service. Never reads or writes the application database."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            if scope.get("path") == "/healthz":
+                response = JSONResponse({"status": "maintenance"})
+            else:
+                response = JSONResponse({"error": "Budget Splitter is undergoing scheduled maintenance. Please try again shortly."},
+                                        status_code=503, headers={"Retry-After": "120"})
+            await response(scope, receive, send)
+        elif scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1013})
+        else:
+            await self.app(scope, receive, send)
+
+
 def main() -> None:
     transport = os.environ.get("EXPENSE_SPLITTER_TRANSPORT", "stdio").strip().lower()
     if transport == "stdio":
@@ -2608,6 +2628,7 @@ def main() -> None:
     app.add_middleware(_BearerAuthMiddleware, token=token)
     app.add_middleware(_SecurityHeadersMiddleware)
     app.add_middleware(_RequestLogMiddleware)
+    app.add_middleware(_DeploymentMaintenance)
     uvicorn.run(app, host=host, port=port, access_log=False)
 
 
