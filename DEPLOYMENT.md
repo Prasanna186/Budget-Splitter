@@ -28,9 +28,9 @@ Offline expenses are scoped to the signed-in account. Older unassigned entries r
 
 1. In Render, create a Blueprint from the GitHub repository and select the branch containing this configuration. Review the free plan and configuration before creating resources.
 2. Supply the direct Neon TLS connection string as `EXPENSE_SPLITTER_DATABASE_URL`. Use the intended Neon project and keep the string in Render's secret settings. The backup command needs a direct connection and a compatible `pg_dump` version.
-3. Supply the Brevo API key and verified sender. The hosted service requires email delivery for verification. Render generates the workspace administrator token and registration access code. Keep the administrator token private and share only the registration code with invited testers.
+3. Supply the Brevo API key and verified sender. The hosted service requires email delivery for verification. Keep the generated workspace administrator token private. Account signup is open and requires email verification.
 4. Open the HTTPS service URL and check `/healthz`. Render supplies its public URL for invitation links. Set `EXPENSE_SPLITTER_PUBLIC_URL` if using a custom domain.
-5. Confirm existing Neon trips appear after signing in and run the checks above. Keep registration restricted until the account security work is complete.
+5. Confirm existing Neon trips appear after signing in and run the checks above.
 
 The template does not create a database or move data. Use a separate Neon branch or database for prelaunch checks. Keep one app instance until concurrent writes are coordinated. A packaged Android APK can follow once the HTTPS deployment is stable.
 

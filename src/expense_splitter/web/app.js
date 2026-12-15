@@ -324,7 +324,6 @@
     $("#auth-password").required = !forgot;
     $("#auth-forgot").classList.toggle("hidden", mode !== "login");
     $("#auth-name-wrap").classList.toggle("hidden", !registering);
-    $("#auth-code-wrap").classList.toggle("hidden", !registering);
     $("#auth-name").required = registering;
     $("#auth-password").autocomplete = registering || mode === "reset" ? "new-password" : "current-password";
     $("#auth-kicker").textContent = registering ? "START YOUR SHARED WORKSPACE" : "WELCOME BACK";
@@ -422,7 +421,6 @@
       const body = { email: $("#auth-email").value.trim(), password: $("#auth-password").value };
       if (operation === "register") {
         body.display_name = $("#auth-name").value.trim();
-        body.registration_code = $("#auth-code").value;
       }
       const response = await fetch(`${state.base}/api/auth/${operation}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const result = await response.json();

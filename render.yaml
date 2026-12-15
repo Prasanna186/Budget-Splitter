@@ -17,8 +17,6 @@ services:
         sync: false
       - key: EXPENSE_SPLITTER_TOKEN
         generateValue: true
-      - key: EXPENSE_SPLITTER_REGISTRATION_CODE
-        generateValue: true
       - key: EXPENSE_SPLITTER_TRUST_PROXY_HEADERS
         value: "1"
       - key: EXPENSE_SPLITTER_CLIENT_IP_HEADER

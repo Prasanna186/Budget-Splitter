@@ -1694,11 +1694,6 @@ async def _api_auth(request: Request) -> JSONResponse:
         if len(password) > 1024:
             raise ValueError("Password is too long.")
         if operation == "register":
-            registration_code = os.environ.get("EXPENSE_SPLITTER_REGISTRATION_CODE", "").strip()
-            if registration_code and not hmac.compare_digest(
-                str(body.get("registration_code", "")).encode(), registration_code.encode()
-            ):
-                raise ValueError("A valid registration access code is required.")
             display_name = str(body.get("display_name", "")).strip()
             if len(display_name) < 2:
                 raise ValueError("Enter your name")

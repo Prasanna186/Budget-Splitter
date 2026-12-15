@@ -105,6 +105,16 @@ class LaunchChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200, body)
         return body["token"]
 
+    async def test_open_signup_still_requires_email_verification(self):
+        os.environ["EXPENSE_SPLITTER_REGISTRATION_CODE"] = "legacy-code"
+        status, body = await self.request("POST", "/api/auth/register", {
+            "display_name": "New User", "email": "new@example.com", "password": "strong-test-password"
+        })
+        self.assertEqual(status, 202, body)
+        self.assertTrue(body["verification_required"])
+        self.assertNotIn("token", body)
+        self.assertEqual(len(self.messages), 1)
+
     async def test_account_recovery_and_deletion(self):
         session = await self.account("Owner")
         status, _ = await self.request("POST", "/api/auth/forgot", {"email": "owner@example.com"})
