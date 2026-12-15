@@ -75,3 +75,17 @@ test("stops syncing when the account changes", async () => {
   assert.deepEqual(requests, ["first"]);
   assert.equal(app.pendingExpenses()[0].queue_id, "second");
 });
+
+test("syncs a restored cookie session with an account guard", async () => {
+  let headers;
+  const app = harness(async (url, options) => {
+    headers = options.headers;
+    return ok();
+  });
+  app.state.user = { id: "alice" };
+  app.localStorage.setItem(app.outboxKey, JSON.stringify([entry("first", "alice")]));
+  await app.syncOfflineExpenses();
+  assert.equal(headers["X-Account-Id"], "alice");
+  assert.equal(headers.Authorization, undefined);
+  assert.equal(app.pendingExpenses().length, 0);
+});

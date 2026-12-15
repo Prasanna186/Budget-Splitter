@@ -75,7 +75,51 @@ _operational_worker_started = False
 _IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 _MAX_RECEIPT_BYTES = 5 * 1024 * 1024
 _WEB_DIR = Path(__file__).resolve().parent / "web"
+_SESSION_COOKIE = "budget_split_session"
 _CATEGORIES = {"accommodation", "food", "transport", "activities", "shopping", "groceries", "other"}
+
+# Monetary values are stored in ten-thousandths of a currency unit. Currency
+# precision is enforced at input and rounding boundaries using ISO 4217 digits.
+_MONEY_SCALE = 10000
+_ZERO_DIGIT_CURRENCIES = set("BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF".split())
+_THREE_DIGIT_CURRENCIES = set("BHD IQD JOD KWD LYD OMR TND".split())
+_FOUR_DIGIT_CURRENCIES = {"CLF", "UYW"}
+_MONEY_COLUMNS = {
+    "trips": ("budget_total_minor",), "category_budgets": ("amount_minor",),
+    "expenses": ("amount_minor", "trip_amount_minor"),
+    "expense_shares": ("amount_minor", "trip_amount_minor"),
+    "settlements": ("amount_minor",), "person_budgets": ("amount_minor",),
+    "recurring_expenses": ("amount_minor",),
+}
+
+
+def _currency_digits(currency: str) -> int:
+    if currency in _ZERO_DIGIT_CURRENCIES:
+        return 0
+    if currency in _THREE_DIGIT_CURRENCIES:
+        return 3
+    if currency in _FOUR_DIGIT_CURRENCIES:
+        return 4
+    return 2
+
+
+def _currency_quantum(currency: str) -> int:
+    return 10 ** (4 - _currency_digits(currency))
+
+
+def _upgrade_money_values(connection: Any) -> None:
+    """Convert the old hundredths representation once, within the DB transaction."""
+    if DATABASE_URL:
+        connection.execute("SELECT pg_advisory_xact_lock(742938105)")
+    elif not connection.in_transaction:
+        connection.execute("BEGIN IMMEDIATE")
+    connection.execute("CREATE TABLE IF NOT EXISTS app_migrations (name TEXT PRIMARY KEY)")
+    if connection.execute("SELECT name FROM app_migrations WHERE name=?", ("money_scale_10000",)).fetchone():
+        return
+    for table, columns in _MONEY_COLUMNS.items():
+        assignments = ",".join(f"{column}={column}*100" for column in columns)
+        connection.execute(f"UPDATE {table} SET {assignments}")
+    connection.execute("INSERT INTO app_migrations(name) VALUES(?)", ("money_scale_10000",))
 
 _MIGRATION_TABLES = (
     "trips", "participants", "category_budgets", "users", "expenses", "expense_shares",
@@ -234,6 +278,25 @@ def _upgrade_trip_data(data: dict[str, Any]) -> dict[str, Any]:
         for payment in trip["payments"]:
             payment.setdefault("created_at", _now())
     return data
+
+
+def _upgrade_v1_backup(trip: dict[str, Any], person_budgets: list[dict], recurring: list[dict]) -> None:
+    """Convert a version 1 backup from hundredths without changing its value."""
+    budget = trip.get("budget", {})
+    if budget.get("total_minor") is not None:
+        budget["total_minor"] *= 100
+    for category in budget.get("categories_minor", {}):
+        budget["categories_minor"][category] *= 100
+    for expense in trip.get("expenses", []):
+        expense["amount_minor"] *= 100
+        expense["trip_amount_minor"] *= 100
+        for key in ("shares_minor", "trip_shares_minor"):
+            for person in expense[key]:
+                expense[key][person] *= 100
+    for payment in trip.get("payments", []):
+        payment["amount_minor"] *= 100
+    for row in person_budgets + recurring:
+        row["amount_minor"] = int(row["amount_minor"]) * 100
 
 
 def _write_trip(connection: sqlite3.Connection, trip: dict[str, Any]) -> None:
@@ -432,6 +495,7 @@ def _initialize_database_once() -> None:
                 raise ValueError(f"Could not import legacy expense data: {exc}") from exc
             for trip in legacy["trips"].values():
                 _write_trip(connection, trip)
+        _upgrade_money_values(connection)
     _db_initialized = True
 
 
@@ -453,6 +517,8 @@ def migrate_sqlite_to_postgres(source_path: str) -> dict[str, int]:
             if occupied:
                 raise ValueError("The PostgreSQL database must be empty before importing. Non-empty tables: " + ", ".join(occupied))
             existing = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            scaled = "app_migrations" in existing and source.execute(
+                "SELECT 1 FROM app_migrations WHERE name='money_scale_10000'").fetchone() is not None
             for table in _MIGRATION_TABLES:
                 if table not in existing:
                     continue
@@ -462,8 +528,10 @@ def migrate_sqlite_to_postgres(source_path: str) -> dict[str, int]:
                 if rows:
                     names = ",".join(f'"{name}"' for name in columns)
                     placeholders = ",".join("?" for _ in columns)
+                    money_columns = _MONEY_COLUMNS.get(table, ()) if not scaled else ()
                     target.executemany(f'INSERT INTO "{table}" ({names}) VALUES ({placeholders})',
-                                       [tuple(row[name] for name in columns) for row in rows])
+                                       [tuple(row[name] * 100 if name in money_columns and row[name] is not None
+                                              else row[name] for name in columns) for row in rows])
                 counts[table] = len(rows)
     finally:
         source.close()
@@ -617,31 +685,47 @@ def _decimal(value: str | int | float, label: str) -> Decimal:
     return result
 
 
-def _amount_to_minor_units(amount: str | int | float) -> int:
+def _amount_to_minor_units(amount: str | int | float, currency: str, *, allow_zero: bool = False) -> int:
     value = _decimal(amount, "Amount")
-    if value <= 0:
+    if value < 0 or (value == 0 and not allow_zero):
         raise ValueError("Amount must be greater than zero")
-    minor = value * 100
+    if value > Decimal("100000000000"):
+        raise ValueError("Amount is too large")
+    minor = value * _MONEY_SCALE
+    quantum = _currency_quantum(currency)
+    if minor % quantum:
+        raise ValueError(f"{currency} supports at most {_currency_digits(currency)} decimal places")
     if minor != minor.to_integral_value():
-        raise ValueError("Amount can have at most two decimal places")
+        raise ValueError("Invalid amount precision")
     return int(minor)
 
 
 def _money(minor_units: int, currency: str) -> str:
-    sign = "-" if minor_units < 0 else ""
-    magnitude = abs(minor_units)
-    return f"{currency} {sign}{magnitude // 100}.{magnitude % 100:02d}"
+    return f"{currency} {_decimal_money(minor_units, currency)}"
+
+
+def _decimal_money(units: int, currency: str) -> str:
+    digits = _currency_digits(currency)
+    # Preserve historical fractional amounts even for currencies now restricted to whole units.
+    if units % _currency_quantum(currency):
+        digits = max(digits, len(f"{abs(units) % _MONEY_SCALE:04d}".rstrip("0")))
+    return f"{Decimal(units) / _MONEY_SCALE:.{digits}f}"
+
+
+def _round_currency(units: Decimal, currency: str) -> int:
+    quantum = _currency_quantum(currency)
+    return int((units / quantum).quantize(Decimal("1"), rounding=ROUND_HALF_UP)) * quantum
 
 
 def _split_shares(trip: dict[str, Any], amount_minor: int, split_among: list[str] | None,
-                  shares: dict[str, str | int | float] | None) -> dict[str, int]:
+                  shares: dict[str, str | int | float] | None, currency: str) -> dict[str, int]:
     if shares is not None:
         normalized: dict[str, int] = {}
         for name, amount in shares.items():
             person = _participant(trip, name)
             if person in normalized:
                 raise ValueError("A participant can only appear once in shares")
-            normalized[person] = _amount_to_minor_units(amount)
+            normalized[person] = _amount_to_minor_units(amount, currency, allow_zero=True)
         if not normalized:
             raise ValueError("Provide at least one participant share")
         if sum(normalized.values()) != amount_minor:
@@ -655,8 +739,9 @@ def _split_shares(trip: dict[str, Any], amount_minor: int, split_among: list[str
         raise ValueError("Choose at least one participant to split the expense")
     if len({person.casefold() for person in people}) != len(people):
         raise ValueError("A participant can only appear once in split_among")
-    base, remainder = divmod(amount_minor, len(people))
-    return {person: base + (1 if index < remainder else 0) for index, person in enumerate(people)}
+    quantum = _currency_quantum(currency)
+    base, remainder = divmod(amount_minor // quantum, len(people))
+    return {person: (base + (1 if index < remainder else 0)) * quantum for index, person in enumerate(people)}
 
 
 def _receipt_fields(receipt_base64: str | None, receipt_mime_type: str | None) -> dict[str, str] | None:
@@ -689,27 +774,29 @@ def _build_expense(trip: dict[str, Any], description: str, amount: str | int | f
                    receipt: dict[str, str] | None = None, category: str = "other",
                    spent_on: str | None = None) -> dict[str, Any]:
     expense_currency = _currency(currency or trip["currency"])
-    amount_minor = _amount_to_minor_units(amount)
+    amount_minor = _amount_to_minor_units(amount, expense_currency)
     rate = _decimal(exchange_rate_to_trip if exchange_rate_to_trip is not None else "1", "Exchange rate")
     if rate <= 0:
         raise ValueError("Exchange rate must be greater than zero")
     if expense_currency == trip["currency"] and rate != 1:
         raise ValueError("Exchange rate must be 1 when expense currency matches the trip currency")
-    converted_minor = int((Decimal(amount_minor) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    converted_minor = _round_currency(Decimal(amount_minor) * rate, trip["currency"])
     if converted_minor <= 0:
         raise ValueError("Converted amount rounds to zero in the trip currency")
 
-    shares_minor = _split_shares(trip, amount_minor, split_among, shares)
+    shares_minor = _split_shares(trip, amount_minor, split_among, shares, expense_currency)
     if expense_currency == trip["currency"]:
         trip_shares_minor = shares_minor.copy()
     else:
         # Allocate the rounded total using the largest fractional remainders.
-        exact_shares = {person: Decimal(value) * rate for person, value in shares_minor.items()}
+        quantum = _currency_quantum(trip["currency"])
+        exact_shares = {person: Decimal(value) * rate / quantum for person, value in shares_minor.items()}
         trip_shares_minor = {person: int(value) for person, value in exact_shares.items()}
-        residue = converted_minor - sum(trip_shares_minor.values())
+        residue = converted_minor // quantum - sum(trip_shares_minor.values())
         ranked = sorted(exact_shares, key=lambda person: exact_shares[person] - trip_shares_minor[person], reverse=True)
         for person in ranked[:residue]:
             trip_shares_minor[person] += 1
+        trip_shares_minor = {person: value * quantum for person, value in trip_shares_minor.items()}
 
     timestamp = _now()
     return {"id": str(uuid.uuid4()), "description": description.strip(),
@@ -809,10 +896,10 @@ def set_trip_budget(trip_id: str, amount: str | int | float | None,
     budget_category = category.strip().lower()
     if budget_category != "total":
         budget_category = _category(budget_category)
-    amount_minor = None if amount is None else _amount_to_minor_units(amount)
     with _lock:
         data = _load(trip_id)
         trip = _trip(data, trip_id)
+        amount_minor = None if amount is None else _amount_to_minor_units(amount, trip["currency"])
         budget = trip.setdefault("budget", {"total_minor": None, "categories_minor": {}})
         if budget_category == "total":
             budget["total_minor"] = amount_minor
@@ -869,7 +956,7 @@ def update_expense(trip_id: str, expense_id: str, description: str | None = None
         new_description = (description if description is not None else old["description"]).strip()
         if not new_description:
             raise ValueError("Expense description cannot be empty")
-        new_amount = amount if amount is not None else str(Decimal(old["amount_minor"]) / 100)
+        new_amount = amount if amount is not None else str(Decimal(old["amount_minor"]) / _MONEY_SCALE)
         new_currency = currency if currency is not None else old["currency"]
         new_rate = exchange_rate_to_trip if exchange_rate_to_trip is not None else old["exchange_rate_to_trip"]
         new_payer = paid_by if paid_by is not None else old["paid_by"]
@@ -885,13 +972,13 @@ def update_expense(trip_id: str, expense_id: str, description: str | None = None
         elif changing_amount:
             # Preserve custom amounts proportionally when the amount changes; otherwise keep same people.
             old_total = old["amount_minor"]
-            target_total = _amount_to_minor_units(new_amount)
+            target_total = _amount_to_minor_units(new_amount, _currency(new_currency))
             if target_total == old_total:
-                new_shares = {p: str(Decimal(v) / 100) for p, v in old["shares_minor"].items()}
+                new_shares = {p: str(Decimal(v) / _MONEY_SCALE) for p, v in old["shares_minor"].items()}
             else:
                 raise ValueError("When changing amount, supply shares or split_among so the split is explicit")
         else:
-            new_shares = {p: str(Decimal(v) / 100) for p, v in old["shares_minor"].items()}
+            new_shares = {p: str(Decimal(v) / _MONEY_SCALE) for p, v in old["shares_minor"].items()}
 
         new_expense = _build_expense(trip, new_description, new_amount, new_payer, split_among,
                                      new_shares, new_currency, new_rate,
@@ -1019,12 +1106,12 @@ def export_trip_csv(trip_id: str) -> dict[str, str | int]:
     for expense in expenses:
         writer.writerow({"date": expense.get("spent_on", ""), "description": expense["description"],
                          "category": expense.get("category", "other"), "paid_by": expense["paid_by"],
-                         "amount": f'{Decimal(expense["amount_minor"]) / 100:.2f}',
+                         "amount": _decimal_money(expense["amount_minor"], expense["currency"]),
                          "currency": expense["currency"],
-                         "amount_in_reporting_currency": f'{Decimal(expense["trip_amount_minor"]) / 100:.2f}',
+                         "amount_in_reporting_currency": _decimal_money(expense["trip_amount_minor"], reporting_currency),
                          "reporting_currency": reporting_currency,
                          "exchange_rate_to_trip": expense["exchange_rate_to_trip"],
-                         "shares": json.dumps({person: f"{Decimal(value) / 100:.2f} {expense['currency']}"
+                         "shares": json.dumps({person: f"{_decimal_money(value, expense['currency'])} {expense['currency']}"
                                                for person, value in expense["shares_minor"].items()},
                                               ensure_ascii=False)})
     safe_name = re.sub(r"[^A-Za-z0-9_-]+", "-", trip_name).strip("-") or "trip"
@@ -1057,10 +1144,10 @@ def _is_expense_approved(trip: dict[str, Any], expense: dict[str, Any]) -> bool:
 def record_settlement(trip_id: str, paid_by: str, paid_to: str,
                       amount: str | int | float, note: str = "") -> dict[str, Any]:
     """Record a repayment in the trip currency between a current debtor and creditor."""
-    amount_minor = _amount_to_minor_units(amount)
     with _lock:
         data = _load(trip_id)
         trip = _trip(data, trip_id)
+        amount_minor = _amount_to_minor_units(amount, trip["currency"])
         sender = _participant(trip, paid_by)
         recipient = _participant(trip, paid_to)
         if sender == recipient:
@@ -1223,7 +1310,7 @@ def _send_account_action(request: Request, user_id: str, email: str, purpose: st
         connection.execute("DELETE FROM account_action_tokens WHERE user_id=? AND purpose=?", (user_id, purpose))
         connection.execute("INSERT INTO account_action_tokens(token_hash,user_id,purpose,expires_at) VALUES(?,?,?,?)",
                            (digest, user_id, purpose, expires.isoformat(timespec="seconds")))
-    link = f"{_account_public_url(request)}/#account-action={purpose}&token={token}"
+    link = f"{_account_public_url(request)}/account/{purpose}#account-action={purpose}&token={token}"
     subject = "Verify your Budget Splitter email" if purpose == "verify" else "Reset your Budget Splitter password"
     try:
         _deliver_email(email, subject, f"{subject}\n\nOpen this link to continue:\n{link}\n\nIf you did not request this, you can ignore this email.")
@@ -1367,10 +1454,23 @@ class _BearerAuthMiddleware:
         headers = dict(scope.get("headers", []))
         authorization = headers.get(b"authorization", b"")
         supplied = authorization.removeprefix(b"Bearer ").decode("utf-8", "ignore") if authorization.startswith(b"Bearer ") else ""
+        if not authorization and path.startswith("/api/"):
+            request = Request(scope)
+            supplied = request.cookies.get(_SESSION_COOKIE, "")
+            if supplied and scope.get("method") not in {"GET", "HEAD", "OPTIONS"}:
+                expected = urlsplit(_account_public_url(request))
+                origin = headers.get(b"origin", b"").decode("ascii", "ignore")
+                if origin != f"{expected.scheme}://{expected.netloc}":
+                    await self._reject(send, 403, "A same-origin request is required.")
+                    return
         is_admin = bool(supplied) and hmac.compare_digest(supplied.encode(), self.token)
         user_id = None if is_admin else await run_in_threadpool(_session_user, supplied)
         if not is_admin and not user_id:
             await self._reject(send, 401, "Sign in to continue.")
+            return
+        expected_user = headers.get(b"x-account-id", b"").decode("utf-8", "ignore")
+        if expected_user and expected_user != user_id:
+            await self._reject(send, 403, "The signed-in account has changed.")
             return
         if path.startswith("/mcp") and not is_admin:
             await self._reject(send, 403, "Account sessions are for the trip interface; use the workspace token for MCP.")
@@ -1563,11 +1663,13 @@ async def _api_auth(request: Request) -> JSONResponse:
             user = connection.execute("SELECT id,email,display_name FROM users WHERE id=?", (user_id,)).fetchone()
         return JSONResponse(dict(user) if user else {"error": "Account not found"}, status_code=200 if user else 404)
     if operation == "logout":
-        supplied = request.headers.get("authorization", "").removeprefix("Bearer ")
+        supplied = request.headers.get("authorization", "").removeprefix("Bearer ") or request.cookies.get(_SESSION_COOKIE, "")
         with _database_connection() as connection:
             connection.execute("DELETE FROM auth_sessions WHERE token_hash=?",
                                (hashlib.sha256(supplied.encode()).hexdigest(),))
-        return JSONResponse({"status": "signed out"})
+        response = JSONResponse({"status": "signed out"})
+        response.delete_cookie(_SESSION_COOKIE, path="/", httponly=True, samesite="lax")
+        return response
     try:
         body = await _account_json(request)
         if operation == "verify":
@@ -1627,7 +1729,12 @@ async def _api_auth(request: Request) -> JSONResponse:
         token, expires_at = _issue_session(user_id)
         with _database_connection() as connection:
             user = connection.execute("SELECT id,email,display_name FROM users WHERE id=?", (user_id,)).fetchone()
-        return JSONResponse({"token": token, "expires_at": expires_at, "user": dict(user)}, status_code=201 if operation == "register" else 200)
+        response = JSONResponse({"token": token, "expires_at": expires_at, "user": dict(user)}, status_code=201 if operation == "register" else 200)
+        response.set_cookie(_SESSION_COOKIE, token, max_age=30 * 24 * 60 * 60, path="/",
+                            secure=urlsplit(_account_public_url(request)).scheme == "https",
+                            httponly=True, samesite="lax")
+        response.headers["Cache-Control"] = "no-store"
+        return response
     except (ValueError, KeyError, TypeError) as exc:
         return _api_error(exc)
 
@@ -1876,7 +1983,7 @@ async def _api_person_budgets(request: Request) -> JSONResponse:
             person = str(body.get("participant_name", "")).strip()
             trip = _trip(_load(trip_id), trip_id)
             person = _participant(trip, person)
-            amount = _amount_to_minor_units(body["amount"])
+            amount = _amount_to_minor_units(body["amount"], trip["currency"])
             with _database_connection() as connection:
                 connection.execute("INSERT INTO person_budgets(trip_id,participant_name,amount_minor) VALUES(?,?,?) ON CONFLICT(trip_id,participant_name) DO UPDATE SET amount_minor=excluded.amount_minor", (trip_id, person, amount))
             _record_audit(trip_id, _request_user_id(request), "updated personal budget", details={"participant": person})
@@ -1911,7 +2018,7 @@ async def _api_recurring(request: Request) -> JSONResponse:
             trip = _trip(_load(trip_id), trip_id)
             payer = _participant(trip, str(body.get("paid_by", "")))
             currency = _currency(body.get("currency", trip["currency"]))
-            amount_minor = _amount_to_minor_units(body["amount"])
+            amount_minor = _amount_to_minor_units(body["amount"], currency)
             rate = _decimal(body.get("exchange_rate_to_trip", "1"), "Exchange rate")
             if rate <= 0 or (currency == trip["currency"] and rate != 1):
                 raise ValueError("Enter a positive exchange rate (use 1 for the trip currency)")
@@ -1941,7 +2048,7 @@ async def _api_recurring(request: Request) -> JSONResponse:
                     run_count = 0
                     next_date = date.fromisoformat(item["next_date"])
                     while next_date.isoformat() <= today and run_count < 12:
-                        add_expense(trip_id, item["description"], str(Decimal(item["amount_minor"]) / 100),
+                        add_expense(trip_id, item["description"], str(Decimal(item["amount_minor"]) / _MONEY_SCALE),
                                     item["paid_by"], json.loads(item["split_json"]), None,
                                     item["currency"], item["exchange_rate_to_trip"],
                                     category=item["category"], spent_on=next_date.isoformat())
@@ -1971,18 +2078,20 @@ async def _api_backup(request: Request) -> JSONResponse:
         itinerary = [dict(row) for row in connection.execute("SELECT title,starts_at,location,notes,booking_reference FROM itinerary_items WHERE trip_id=? ORDER BY starts_at", (trip_id,))]
         person_budgets = [dict(row) for row in connection.execute("SELECT participant_name,amount_minor FROM person_budgets WHERE trip_id=?", (trip_id,))]
         recurring = [dict(row) for row in connection.execute("SELECT description,amount_minor,currency,exchange_rate_to_trip,paid_by,category,interval_days,next_date,split_json FROM recurring_expenses WHERE trip_id=?", (trip_id,))]
-    return JSONResponse({"backup_version": 1, "exported_at": _now(), "trip": trip,
+    return JSONResponse({"backup_version": 2, "exported_at": _now(), "trip": trip,
                          "itinerary": itinerary, "person_budgets": person_budgets, "recurring": recurring})
 
 
 async def _api_restore_backup(request: Request) -> JSONResponse:
     try:
         body = await request.json()
-        if body.get("backup_version") != 1 or not isinstance(body.get("trip"), dict):
+        if body.get("backup_version") not in (1, 2) or not isinstance(body.get("trip"), dict):
             raise ValueError("Choose a valid Budget Splitter backup file")
         backup_trip = copy.deepcopy(body["trip"])
         source_id = str(backup_trip.get("id", "import"))
         upgraded = _upgrade_trip_data({"trips": {source_id: backup_trip}})["trips"][source_id]
+        if body["backup_version"] == 1:
+            _upgrade_v1_backup(upgraded, body.get("person_budgets", []), body.get("recurring", []))
         user_id = _request_user_id(request)
         if user_id:
             with _database_connection() as connection:
@@ -2020,6 +2129,10 @@ async def _api_restore_backup(request: Request) -> JSONResponse:
 
 async def _ui_index(request: Request) -> FileResponse:
     return FileResponse(_WEB_DIR / "index.html")
+
+
+async def _asset_links(request: Request) -> FileResponse:
+    return FileResponse(_WEB_DIR / "assetlinks.json", media_type="application/json")
 
 
 async def _ui_manifest(request: Request) -> FileResponse:
@@ -2529,6 +2642,9 @@ async def _api_export(request: Request) -> JSONResponse:
 def _web_routes() -> list[Any]:
     return [
         Route("/", _ui_index),
+        Route("/account/reset", _ui_index),
+        Route("/account/verify", _ui_index),
+        Route("/.well-known/assetlinks.json", _asset_links),
         Route("/healthz", _healthz, methods=["GET"]),
         Route("/statusz", _statusz, methods=["GET"]),
         Route("/api/admin/database-backup", _api_admin_backup, methods=["GET"]),

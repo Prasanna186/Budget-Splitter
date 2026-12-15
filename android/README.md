@@ -1,6 +1,6 @@
 # Budget Splitter for Android
 
-The Android app opens the hosted HTTPS Budget Splitter workspace in a restricted WebView. It uses the same accounts and Neon-backed data as the website. Account email links open in the browser. An internet connection is required for initial sign-in and server operations.
+The Android app opens the hosted HTTPS Budget Splitter workspace in a restricted WebView. It uses the same accounts and Neon-backed data as the website. An internet connection is required for server operations. Verified account links can open in the app after the hosted association file and signed APK are updated.
 
 ## Install a test release
 
@@ -8,7 +8,7 @@ Download the signed APK from the GitHub release or the **Android APK** Actions a
 
 ## Build and sign
 
-The GitHub Actions workflow builds a signed release using Java 17, Gradle 8.9 and Android SDK 35. It verifies the APK signature before uploading the artifact. For a local build, install those tools and run `gradle -p android :app:assembleDebug`.
+The GitHub Actions workflow builds a signed release using Java 17, Gradle 8.9 and Android SDK 35. It verifies the APK signature before uploading the artifact. For a local build, install those tools and run `gradle -p android :app:assembleDebug`. App Link verification requires the release signing certificate listed in `src/expense_splitter/web/assetlinks.json`.
 
 Release signing uses the `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` environment variables. The GitHub workflow obtains the key and password from encrypted repository secrets.
 
@@ -20,4 +20,13 @@ Increment `versionCode` and `versionName` in `app/build.gradle` for every distri
 
 ## Pilot checks
 
-Test sign-in, email verification and reset in the browser, trip creation, expense entry, receipt selection, settlement summaries, and reopening the app on a real Android device. The hosted site remains subject to Render Free cold starts. Browser-only downloads such as CSV and backup exports should be used from the website until native download support is added.
+After deploying the backend and installing the signed APK, connect an Android device with USB debugging enabled. Run `./scripts/check_android_device.ps1 -Launch` from the repository root on Windows with ADB on PATH. Use `-Adb "C:\\path\\to\\adb.exe"` or `-Serial DEVICE_ID` if needed. The script checks installation and reports App Link verification. Complete these manual checks on the phone
+
+1. Sign in, close the app, reopen it, and confirm the account remains signed in. Sign out and confirm reopening requires sign-in.
+2. Open a trip, open a dialog, and use Android Back. Confirm the dialog closes, then Back returns to My trips.
+3. Export CSV and a trip backup using the system save picker. Open both files and restore the backup as a new trip.
+4. Request a password reset, open the email link, and confirm it opens Budget Splitter. Set a new password and sign in. Check email verification links too.
+5. Switch through all themes and check status and navigation bar colors.
+6. Check JPY, USD and KWD expenses and splits. Confirm balances and settlements add up.
+
+Android App Links may open in the browser if verification is pending or the user has disabled supported links. Check Android Settings → Apps → Budget Splitter → Open by default. The hosted site remains subject to Render Free cold starts.

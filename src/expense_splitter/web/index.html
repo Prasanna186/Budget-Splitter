@@ -8,7 +8,7 @@
   <title>Budget Splitter</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/assets/app-icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/assets/styles.css?v=23">
+  <link rel="stylesheet" href="/assets/styles.css?v=24">
 </head>
 <body>
   <main id="auth-page" class="auth-page hidden" aria-labelledby="auth-title">
@@ -166,7 +166,7 @@
     <form method="dialog" class="modal-card" id="expense-form">
       <button class="modal-close" value="cancel" aria-label="Close">×</button><div class="modal-symbol green">↗</div><div class="eyebrow">KEEP THE TAB CLEAR</div><h2 id="expense-dialog-title">Add an expense</h2><p class="modal-copy">Add the details and choose how to split it.</p>
       <div class="form-grid"><label class="span-two">What was it for?<input id="expense-description" required maxlength="120" placeholder="Dinner at the little place"></label>
-        <label>Amount<input id="expense-amount" required type="number" min="0.01" step="0.01" placeholder="0.00"></label>
+        <label>Amount<input id="expense-amount" required type="number" min="0.0001" step="any" placeholder="0.00"></label>
         <label>Currency<select id="expense-currency" required aria-label="Expense currency"></select></label>
         <label>Paid by<select id="expense-payer" required></select></label>
         <label>Category<select id="expense-category"><option value="food">Food</option><option value="accommodation">Accommodation</option><option value="transport">Transport</option><option value="activities">Activities</option><option value="groceries">Groceries</option><option value="shopping">Shopping</option><option value="other">Other</option></select></label>
@@ -225,6 +225,6 @@
       <button class="button button-primary button-wide" type="submit">Permanently delete account</button>
     </form>
   </dialog>
-  <script src="/assets/app.js?v=20261215-account-security" defer></script>
+  <script src="/assets/app.js?v=20261215-android" defer></script>
 </body>
 </html>

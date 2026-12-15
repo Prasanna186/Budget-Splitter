@@ -40,6 +40,10 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
           gradle -p android :app:assembleRelease :app:lintRelease --no-daemon
           "${ANDROID_HOME}/build-tools/34.0.0/apksigner" verify --verbose android/app/build/outputs/apk/release/app-release.apk
+          actual=$("${ANDROID_HOME}/build-tools/34.0.0/apksigner" verify --print-certs android/app/build/outputs/apk/release/app-release.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          expected=$(python -c 'import json; print(json.load(open("src/expense_splitter/web/assetlinks.json"))[0]["target"]["sha256_cert_fingerprints"][0].replace(":", "").lower())')
+          test -n "$actual" && test "$actual" = "$expected" || { echo "APK certificate does not match the App Links certificate"; exit 1; }
+          echo "APK signature and App Links certificate verified."
       - uses: actions/upload-artifact@v4
         with:
           name: budget-splitter-android

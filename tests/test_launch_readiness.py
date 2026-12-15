@@ -65,7 +65,7 @@ class LaunchChecks(unittest.IsolatedAsyncioTestCase):
         if token:
             headers.append((b"authorization", ("Bearer " + token).encode()))
         headers.extend(extra_headers)
-        scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
                  "method": method, "scheme": "https", "path": path, "raw_path": path.encode(),
                  "query_string": parsed.query.encode(), "headers": headers, "client": ("127.0.0.1", 1234),
                  "server": ("example.com", 443)}
@@ -83,6 +83,7 @@ class LaunchChecks(unittest.IsolatedAsyncioTestCase):
             messages.append(message)
 
         await self.app(scope, receive, send)
+        self.last_headers = dict(next(m["headers"] for m in messages if m["type"] == "http.response.start"))
         status = next(m["status"] for m in messages if m["type"] == "http.response.start")
         payload = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
         return status, json.loads(payload) if payload else {}
@@ -210,6 +211,77 @@ class LaunchChecks(unittest.IsolatedAsyncioTestCase):
         expense = loaded["expenses"][0]
         self.assertEqual(sum(expense["trip_shares_minor"].values()), expense["trip_amount_minor"])
         self.assertEqual(sum(appcode._calculate_balances(loaded).values()), 0)
+
+    async def test_currency_precision_and_cross_currency_allocation(self):
+        trip = appcode.create_trip("Yen trip", ["A", "B", "C"], "JPY")["trip_id"]
+        appcode.add_expense(trip, "Train", "5", "A")
+        appcode.add_expense(trip, "Coffee", "1.235", "B", currency="KWD", exchange_rate_to_trip="100")
+        loaded = appcode._load(trip)["trips"][trip]
+        yen, dinar = loaded["expenses"]
+        self.assertEqual(appcode._money(yen["amount_minor"], "JPY"), "JPY 5")
+        self.assertEqual(sorted(yen["shares_minor"].values()), [10000, 20000, 20000])
+        self.assertEqual(appcode._money(dinar["amount_minor"], "KWD"), "KWD 1.235")
+        self.assertEqual(appcode._money(dinar["trip_amount_minor"], "JPY"), "JPY 124")
+        self.assertEqual(sum(dinar["trip_shares_minor"].values()), dinar["trip_amount_minor"])
+        self.assertEqual(sum(appcode._calculate_balances(loaded).values()), 0)
+        with self.assertRaises(ValueError):
+            appcode.add_expense(trip, "Invalid", "1.1", "A")
+        with self.assertRaises(ValueError):
+            appcode.add_expense(trip, "Invalid", "1.2345", "A", currency="KWD")
+        self.assertEqual(appcode._money(appcode._amount_to_minor_units("1.2345", "CLF"), "CLF"), "CLF 1.2345")
+
+    async def test_persistent_cookie_and_csrf(self):
+        os.environ["EXPENSE_SPLITTER_REQUIRE_EMAIL_VERIFICATION"] = "0"
+        status, body = await self.request("POST", "/api/auth/register", {
+            "display_name": "Alice", "email": "alice@example.com", "password": "strong-test-password"
+        })
+        self.assertEqual(status, 201, body)
+        cookie = self.last_headers[b"set-cookie"].decode()
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("Secure", cookie)
+        self.assertIn("Max-Age=", cookie)
+        cookie_header = (b"cookie", cookie.split(";", 1)[0].encode())
+        status, me = await self.request("GET", "/api/auth/me", extra_headers=[cookie_header])
+        self.assertEqual(status, 200)
+        self.assertEqual(me["email"], "alice@example.com")
+        self.assertEqual((await self.request("GET", "/api/auth/me", extra_headers=[
+            cookie_header, (b"x-account-id", b"another-account")]))[0], 403)
+        self.assertEqual((await self.request("POST", "/api/auth/logout", extra_headers=[cookie_header]))[0], 403)
+        self.assertEqual((await self.request("POST", "/api/auth/logout", extra_headers=[
+            cookie_header, (b"origin", b"https://evil.example")]))[0], 403)
+        self.assertEqual((await self.request("POST", "/api/auth/logout", extra_headers=[
+            cookie_header, (b"origin", b"https://example.com")]))[0], 200)
+        self.assertEqual((await self.request("GET", "/api/auth/me", extra_headers=[cookie_header]))[0], 401)
+
+    async def test_money_migration_is_idempotent(self):
+        trip = appcode.create_trip("Old", ["A", "B"], "USD")["trip_id"]
+        appcode.add_expense(trip, "Lunch", "12.34", "A")
+        with appcode._database_connection() as connection:
+            connection.execute("DELETE FROM app_migrations WHERE name=?", ("money_scale_10000",))
+            connection.execute("UPDATE expenses SET amount_minor=1234,trip_amount_minor=1234 WHERE trip_id=?", (trip,))
+            connection.execute("UPDATE expense_shares SET amount_minor=617,trip_amount_minor=617 WHERE expense_id IN (SELECT id FROM expenses WHERE trip_id=?)", (trip,))
+        with appcode._database_connection() as connection:
+            appcode._upgrade_money_values(connection)
+        with appcode._database_connection() as connection:
+            appcode._upgrade_money_values(connection)
+        expense = appcode._load(trip)["trips"][trip]["expenses"][0]
+        self.assertEqual(appcode._money(expense["amount_minor"], "USD"), "USD 12.34")
+        self.assertEqual(sum(expense["shares_minor"].values()), expense["amount_minor"])
+
+    async def test_old_backup_upgrade_and_android_links(self):
+        trip = {"budget": {"total_minor": 1200, "categories_minor": {"food": 500}},
+                "expenses": [{"amount_minor": 100, "trip_amount_minor": 200,
+                              "shares_minor": {"A": 100}, "trip_shares_minor": {"A": 200}}],
+                "payments": [{"amount_minor": 50}]}
+        people, recurring = [{"amount_minor": 500}], [{"amount_minor": 300}]
+        appcode._upgrade_v1_backup(trip, people, recurring)
+        self.assertEqual(trip["budget"]["total_minor"], 120000)
+        self.assertEqual(trip["expenses"][0]["trip_shares_minor"]["A"], 20000)
+        self.assertEqual(people[0]["amount_minor"], 50000)
+        self.assertEqual(recurring[0]["amount_minor"], 30000)
+        status, links = await self.request("GET", "/.well-known/assetlinks.json")
+        self.assertEqual(status, 200)
+        self.assertEqual(links[0]["target"]["package_name"], "app.budgetsplitter.mobile")
 
     async def test_operational_status(self):
         self.assertEqual((await self.request("GET", "/statusz"))[0], 200)

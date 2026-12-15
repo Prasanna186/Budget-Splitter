@@ -120,6 +120,10 @@ body[data-theme="postcard"]{--shell-accent:#a95f48;--shell-accent-soft:#f6e8dc}
 body[data-theme="coastal"]{--shell-accent:#287a76;--shell-accent-soft:#d9efeb}
 body[data-theme="lavender"]{--shell-accent:#76558f;--shell-accent-soft:#eee5f5}
 body[data-theme="midnight"]{--shell-accent:#d4a16f;--shell-accent-soft:#40382f}
+body[data-theme="postcard"]{--android-bar:#f6eee3}
+body[data-theme="coastal"]{--android-bar:#e3f0ec}
+body[data-theme="lavender"]{--android-bar:#eee5f5}
+body[data-theme="midnight"]{--android-bar:#202b32}
 body[data-theme] .side-link.active,
 body[data-theme] .profile-link{background:var(--shell-accent-soft);border-color:var(--line);color:var(--shell-accent)}
 body[data-theme] .side-link.active:hover,

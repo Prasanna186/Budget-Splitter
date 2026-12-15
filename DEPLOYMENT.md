@@ -60,3 +60,8 @@ The workflow is disabled until these settings are supplied. A successful archive
 ## Account deletion
 
 The profile offers password-confirmed deletion. Shared financial records retain participant names for the remaining members. Owners can transfer a trip to a joined member using Transfer ownership. Without a transfer, owners must explicitly choose to delete all their owned trips, including other members’ records. Review this behavior with users before launch. Encrypted backups retain deleted records until expiry.
+# Currency storage upgrade
+
+This release changes stored monetary integers from hundredths to ten-thousandths. The first startup migrates existing values transactionally and records the migration. Version 1 trip backups remain importable.
+
+Before deploying, verify an encrypted database backup and its restore check. Stop writes and stop the old application instance before starting the new version, since old code interprets these integers differently. Verify trip totals and balances after startup. A rollback to the old code requires restoring the pre-upgrade database into an isolated database and switching to it after verification. Do not run old and new versions against the same database.

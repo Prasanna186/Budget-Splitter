@@ -70,6 +70,7 @@
   function applyTheme(theme, persist = true) {
     const selected = availableThemes.has(theme) ? theme : "postcard";
     document.body.dataset.theme = selected;
+    syncNativeTheme();
     if (persist) {
       try { localStorage.setItem(themeStorageKey, selected); } catch { /* Keep the selection for this page even when storage is unavailable. */ }
     }
@@ -78,8 +79,18 @@
       button.setAttribute("aria-pressed", String(active));
     });
   }
+  function syncNativeTheme() {
+    const color = getComputedStyle(document.body).getPropertyValue("--android-bar").trim();
+    if (color && window.BudgetNative) window.BudgetNative.postMessage(JSON.stringify({ type: "theme", color }));
+  }
+  const zeroDigitCurrencies = new Set("BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX UYI VND VUV XAF XOF XPF".split(" "));
+  const threeDigitCurrencies = new Set("BHD IQD JOD KWD LYD OMR TND".split(" "));
+  function currencyDigits(code) {
+    return zeroDigitCurrencies.has(code) ? 0 : threeDigitCurrencies.has(code) ? 3 : ["CLF", "UYW"].includes(code) ? 4 : 2;
+  }
+  function formatCurrencyValue(value, code) { return Number(value).toFixed(currencyDigits(code)); }
   function amountValue(money) {
-    const match = String(money ?? "").match(/(-?\d[\d,]*(?:\.\d{1,2})?)/);
+    const match = String(money ?? "").match(/(-?\d[\d,]*(?:\.\d+)?)/);
     return match ? Number(match[1].replaceAll(",", "")) : 0;
   }
   function formatDate(value) {
@@ -218,7 +229,7 @@
   }
   async function syncOfflineExpenses() {
     const owner = state.user?.id, token = state.token;
-    if (!owner || !token || offlineSyncRunning || !navigator.onLine) return;
+    if (!owner || offlineSyncRunning || !navigator.onLine) return;
     const queue = pendingExpenses().filter(item => item.owner_id === owner);
     if (!queue.length) { updateOfflineBanner(); return; }
     offlineSyncRunning = true;
@@ -228,7 +239,8 @@
         if (state.user?.id !== owner || state.token !== token) break;
         try {
           await api(`/api/trips/${encodeURIComponent(item.trip_id)}/expenses`, {
-            method: "POST", body: JSON.stringify(item.body), headers: { Authorization: `Bearer ${token}` },
+            method: "POST", body: JSON.stringify(item.body),
+            headers: { "X-Account-Id": owner, ...(token ? { Authorization: `Bearer ${token}` } : {}) },
           });
           synced.add(item.queue_id);
         } catch { /* Keep this entry for a later retry. */ }
@@ -422,6 +434,7 @@
       }
       state.token = result.token; state.user = result.user;
       sessionStorage.setItem("budget_splitter_token", state.token);
+      if (window.BudgetNative) window.BudgetNative.postMessage(JSON.stringify({ type: "session" }));
       await loadDashboard();
       $("#auth-page").classList.add("hidden");
       $(".app-shell").classList.remove("hidden");
@@ -472,7 +485,7 @@
     $("#profile-avatar-large").textContent = initial;
     $("#profile-name").textContent = displayName;
     $("#profile-email").textContent = email;
-    $("#profile-status").textContent = state.demo ? "Preview mode" : state.token ? "Signed in" : "Workspace access";
+    $("#profile-status").textContent = state.demo ? "Preview mode" : state.user?.id ? "Signed in" : "Workspace access";
     $("#sign-out-button").classList.toggle("hidden", state.demo);
   }
   function showProfile() {
@@ -544,8 +557,12 @@
   }
   async function signOut() {
     try {
-      if (state.token) await fetch(`${state.base}/api/auth/logout`, { method: "POST", headers: { Authorization: `Bearer ${state.token}` } });
-    } catch { /* Clear this device's session even if the server is unavailable. */ }
+      const response = await fetch(`${state.base}/api/auth/logout`, { method: "POST", headers: state.token ? { Authorization: `Bearer ${state.token}` } : {} });
+      if (!response.ok && response.status !== 401) throw new Error("Sign out failed.");
+    } catch {
+      if (!window.BudgetNative) { showToast("Could not sign out. Check your connection and try again.", true); return; }
+    }
+    if (window.BudgetNative) window.BudgetNative.postMessage(JSON.stringify({ type: "clear-session" }));
     state.token = "";
     state.user = null;
     state.trips = [];
@@ -570,7 +587,7 @@
   }
   async function acceptPendingInvite() {
     const token = sessionStorage.getItem("budget_splitter_pending_invite");
-    if (!token || !state.token || state.demo) return;
+    if (!token || !state.user?.id || state.demo) return;
     const joined = await api("/api/invites/accept", { method: "POST", body: JSON.stringify({ token }) });
     sessionStorage.removeItem("budget_splitter_pending_invite");
     await loadDashboard(); await openTrip(joined.trip_id);
@@ -713,11 +730,11 @@
     const categoryList = [...new Set([...categoriesListFromSummary(summary), ...categories])];
     $("#tab-budget").innerHTML = `<div class="overview-grid"><article class="panel-card"><div class="panel-title-row"><h3>Trip budget</h3><span class="subtle-label">${escapeHtml(summary.currency || state.trip.currency)}</span></div>
       ${budgetLineHtml("total", "Total trip budget", summary.total)}
-      <form class="budget-form" data-budget-form><input type="hidden" name="category" value="total"><input name="amount" type="number" min="0.01" step="0.01" placeholder="Set total budget" value="${summary.total?.budget ? amountValue(summary.total.budget) : ""}"><button class="button button-primary">Save</button></form>
+      <form class="budget-form" data-budget-form><input type="hidden" name="category" value="total"><input name="amount" type="number" min="0.0001" step="any" placeholder="Set total budget" value="${summary.total?.budget ? amountValue(summary.total.budget) : ""}"><button class="button button-primary">Save</button></form>
       </article><article class="panel-card"><div class="panel-title-row"><h3>Category budgets</h3><span class="subtle-label">Track the things that add up</span></div>
         ${categoryList.map(category => `<div class="budget-category-row"><div class="budget-category-head"><span>${escapeHtml(categoryNames[category] || category)}</span><span>${escapeHtml(summary.categories?.[category]?.spent || `${summary.currency} 0.00`)}</span></div>
           ${budgetLineHtml(category, "", summary.categories?.[category])}
-          <form class="budget-form" data-budget-form><input type="hidden" name="category" value="${escapeHtml(category)}"><input name="amount" type="number" min="0.01" step="0.01" placeholder="Set ${escapeHtml(categoryNames[category] || category)} limit" value="${summary.categories?.[category]?.budget ? amountValue(summary.categories[category].budget) : ""}"><button class="button button-secondary">Save</button></form></div>`).join("")}
+          <form class="budget-form" data-budget-form><input type="hidden" name="category" value="${escapeHtml(category)}"><input name="amount" type="number" min="0.0001" step="any" placeholder="Set ${escapeHtml(categoryNames[category] || category)} limit" value="${summary.categories?.[category]?.budget ? amountValue(summary.categories[category].budget) : ""}"><button class="button button-secondary">Save</button></form></div>`).join("")}
       </article></div>`;
     $$("[data-budget-form]").forEach(form => form.addEventListener("submit", saveBudget));
   }
@@ -728,8 +745,8 @@
     $("#tab-plans").innerHTML = `<div class="overview-grid"><article class="panel-card"><div class="panel-title-row"><div><h3>Trip itinerary</h3><span class="subtle-label">Keep bookings and plans alongside trip expenses</span></div></div>
       <form id="itinerary-form" class="plan-form"><label>Plan or reservation<input name="title" required maxlength="120" placeholder="Museum tickets"></label><div class="form-grid"><label>Date and time<input name="starts_at" type="datetime-local"></label><label>Location<input name="location" maxlength="200" placeholder="Address or meeting point"></label><label>Booking reference<input name="booking_reference" maxlength="100"></label><label class="span-two">Notes<input name="notes" maxlength="2000" placeholder="Confirmation details"></label></div><button class="button button-primary">Add to itinerary</button></form>
       <div class="plan-list">${itinerary.length ? itinerary.map(item => `<div class="plan-row"><div class="mini-avatar">✈</div><div class="settlement-main"><strong>${escapeHtml(item.title)}</strong><span>${escapeHtml(item.starts_at ? new Date(item.starts_at).toLocaleString() : "Date not set")}${item.location ? ` · ${escapeHtml(item.location)}` : ""}</span>${item.booking_reference ? `<span>Booking ref: ${escapeHtml(item.booking_reference)}</span>` : ""}${item.notes ? `<span>${escapeHtml(item.notes)}</span>` : ""}</div><button class="icon-button" data-remove-plan="${escapeHtml(item.item_id)}" aria-label="Remove itinerary item">×</button></div>`).join("") : `<div class="empty-inline">Add your first activity or booking.</div>`}</div></article>
-      <article class="panel-card"><div class="panel-title-row"><div><h3>Per-person budgets</h3><span class="subtle-label">Based on each person's recorded share</span></div></div>${state.trip.participants.map(person => { const item = budgets[person] || {}; return `<form class="person-budget-form" data-person-budget="${escapeHtml(person)}"><div class="settlement-main"><strong>${escapeHtml(person)}</strong><span>${escapeHtml(item.spent || `${state.trip.currency} 0.00`)} spent${item.over_budget ? " · Over budget" : ""}</span></div><input aria-label="${escapeHtml(person)} budget" name="amount" type="number" min="0.01" step="0.01" placeholder="Set budget" value="${item.budget ? amountValue(item.budget) : ""}"><button class="button button-secondary">Save</button></form>`; }).join("")}</article>
-      <article class="panel-card"><div class="panel-title-row"><div><h3>Recurring expenses</h3><span class="subtle-label">Due expenses are added automatically when a trip opens</span></div></div><form id="recurring-form" class="plan-form"><label>Description<input name="description" required placeholder="Weekly accommodation"></label><div class="form-grid"><label>Amount (${escapeHtml(state.trip.currency)})<input name="amount" required type="number" min="0.01" step="0.01"></label><label>Paid by<select name="paid_by">${state.trip.participants.map(person => `<option>${escapeHtml(person)}</option>`).join("")}</select></label><label>Repeat every (days)<input name="interval_days" type="number" min="1" max="365" value="30" required></label><label>First date<input name="next_date" type="date" value="${new Date().toISOString().slice(0, 10)}" required></label><label>Category<select name="category">${categories.map(category => `<option value="${category}">${escapeHtml(categoryNames[category])}</option>`).join("")}</select></label></div><button class="button button-primary">Schedule expense</button></form><div class="plan-list">${state.recurring.length ? state.recurring.map(item => `<div class="plan-row"><div class="mini-avatar">↻</div><div class="settlement-main"><strong>${escapeHtml(item.description)} · ${escapeHtml(item.amount)}</strong><span>Every ${item.interval_days} days · next on ${escapeHtml(item.next_date)}</span></div><button class="icon-button" data-remove-recurring="${escapeHtml(item.recurring_id)}" aria-label="Remove recurring expense">×</button></div>`).join("") : `<div class="empty-inline">No recurring expenses scheduled.</div>`}</div></article></div>`;
+      <article class="panel-card"><div class="panel-title-row"><div><h3>Per-person budgets</h3><span class="subtle-label">Based on each person's recorded share</span></div></div>${state.trip.participants.map(person => { const item = budgets[person] || {}; return `<form class="person-budget-form" data-person-budget="${escapeHtml(person)}"><div class="settlement-main"><strong>${escapeHtml(person)}</strong><span>${escapeHtml(item.spent || `${state.trip.currency} 0.00`)} spent${item.over_budget ? " · Over budget" : ""}</span></div><input aria-label="${escapeHtml(person)} budget" name="amount" type="number" min="0.0001" step="any" placeholder="Set budget" value="${item.budget ? amountValue(item.budget) : ""}"><button class="button button-secondary">Save</button></form>`; }).join("")}</article>
+      <article class="panel-card"><div class="panel-title-row"><div><h3>Recurring expenses</h3><span class="subtle-label">Due expenses are added automatically when a trip opens</span></div></div><form id="recurring-form" class="plan-form"><label>Description<input name="description" required placeholder="Weekly accommodation"></label><div class="form-grid"><label>Amount (${escapeHtml(state.trip.currency)})<input name="amount" required type="number" min="0.0001" step="any"></label><label>Paid by<select name="paid_by">${state.trip.participants.map(person => `<option>${escapeHtml(person)}</option>`).join("")}</select></label><label>Repeat every (days)<input name="interval_days" type="number" min="1" max="365" value="30" required></label><label>First date<input name="next_date" type="date" value="${new Date().toISOString().slice(0, 10)}" required></label><label>Category<select name="category">${categories.map(category => `<option value="${category}">${escapeHtml(categoryNames[category])}</option>`).join("")}</select></label></div><button class="button button-primary">Schedule expense</button></form><div class="plan-list">${state.recurring.length ? state.recurring.map(item => `<div class="plan-row"><div class="mini-avatar">↻</div><div class="settlement-main"><strong>${escapeHtml(item.description)} · ${escapeHtml(item.amount)}</strong><span>Every ${item.interval_days} days · next on ${escapeHtml(item.next_date)}</span></div><button class="icon-button" data-remove-recurring="${escapeHtml(item.recurring_id)}" aria-label="Remove recurring expense">×</button></div>`).join("") : `<div class="empty-inline">No recurring expenses scheduled.</div>`}</div></article></div>`;
     const form = $("#itinerary-form");
     form?.addEventListener("submit", async event => {
       event.preventDefault(); const body = Object.fromEntries(new FormData(form).entries());
@@ -784,7 +801,7 @@
       return `<div class="currency-share-row" data-share-person="${escapeHtml(person)}"><div class="member-summary-header"><div class="currency-share-person"><span class="mini-avatar">${escapeHtml(person.slice(0, 1).toUpperCase())}</span><strong>${escapeHtml(person)}</strong></div>${canSendSummary ? `<button type="button" class="button button-primary member-summary-send" data-send-member="${escapeHtml(person)}" aria-label="Send trip settlement summary to ${escapeHtml(person)}" ${hasContact ? "" : "disabled title=\"Save an email or phone number first\""}><span aria-hidden="true">✉</span> Send summary</button>` : ""}</div><label>Receives in<select data-share-currency>${currencySelectOptions(currency)}</select></label><label>Rate · 1 ${escapeHtml(state.trip.currency)} =<input data-share-rate type="number" min="0.00000001" step="any" value="1" aria-label="Exchange rate for ${escapeHtml(person)}"></label><span class="currency-share-value" data-share-value>—</span><div class="currency-share-actions"><button class="button button-secondary" data-fetch-rate>Get rate</button><button class="button button-primary" data-copy-share>Copy summary</button></div><small class="currency-share-note" data-share-note>Choose a currency and get a reference rate. You can edit it manually.</small>${canSendSummary ? `<form class="contact-form" data-contact-person="${escapeHtml(person)}"><label>Email<input type="email" name="email" maxlength="254" value="${escapeHtml(contact.email || "")}" placeholder="friend@example.com"></label><label>Mobile · international format<input type="tel" name="phone" value="${escapeHtml(contact.phone || "")}" placeholder="+<country code><number>" autocomplete="tel"></label><button class="button button-secondary">Save contact</button></form>` : ""}</div>`;
     }).join("");
     $("#tab-settlements").innerHTML = `<article class="panel-card"><div class="panel-title-row"><div><h3>Record a repayment</h3><span class="subtle-label">Payments are reflected in everyone's updated balance</span></div></div>
-      ${debtors.length && creditors.length ? `<form class="settlement-form" id="settlement-form"><label>Paid by<select name="paid_by">${debtors.map(name => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label>Paid to<select name="paid_to">${creditors.map(name => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label>Amount (${escapeHtml(state.trip.currency)})<input name="amount" required type="number" min="0.01" step="0.01" placeholder="0.00"></label><button class="button button-primary">Record payment</button></form>` : `<div class="empty-inline">No payments are due right now.</div>`}
+      ${debtors.length && creditors.length ? `<form class="settlement-form" id="settlement-form"><label>Paid by<select name="paid_by">${debtors.map(name => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label>Paid to<select name="paid_to">${creditors.map(name => `<option>${escapeHtml(name)}</option>`).join("")}</select></label><label>Amount (${escapeHtml(state.trip.currency)})<input name="amount" required type="number" min="0.0001" step="any" placeholder="0.00"></label><button class="button button-primary">Record payment</button></form>` : `<div class="empty-inline">No payments are due right now.</div>`}
       <div class="panel-title-row" style="margin-top:14px"><h3>Suggested transfers</h3><span class="subtle-label">${suggested.length} remaining</span></div>
       <div class="settlement-list">${suggested.length ? suggested.map(item => `<div class="settlement-row"><div class="mini-avatar">${escapeHtml(item.from.slice(0, 1))}</div><div class="settlement-main"><strong>${escapeHtml(item.from)} pays ${escapeHtml(item.to)}</strong><span>Based on current shared expenses</span></div><span class="settlement-chip">${escapeHtml(item.amount)}</span></div>`).join("") : `<div class="empty-inline">All settled up.</div>`}</div>
       <div class="currency-share-panel"><div class="panel-title-row"><div><h3>Send each friend their total</h3><span class="subtle-label">Convert the trip summary into each person's currency</span></div></div><p class="currency-share-intro">Pick a currency for every friend, fetch an indicative exchange rate, then copy their personal summary. Rates can be adjusted to match the amount charged by your bank.</p><div class="currency-share-list">${friendRows}</div><small class="fx-disclaimer">Reference rates only. Confirm the final amount with your payment provider.</small></div>
@@ -849,10 +866,10 @@
     const total = amountValue(state.budget?.total?.spent || "");
     const balance = amountValue(state.balances?.balances?.[person] || "");
     const transfers = (state.balances?.settlements || []).filter(item => item.from === person || item.to === person);
-    const fmt = value => `${quote} ${(value * rate).toFixed(2)}`;
+    const fmt = value => `${quote} ${formatCurrencyValue(value * rate, quote)}`;
     const balanceText = balance > 0.005 ? `You are owed ${fmt(balance)}.` : balance < -0.005 ? `Your share to pay is ${fmt(Math.abs(balance))}.` : "Your balance is settled.";
     const transferText = transfers.length ? transfers.map(item => `${item.from} pays ${item.to}: ${fmt(amountValue(item.amount))}`).join("\n") : "No payment is due right now.";
-    return `Trip summary · ${state.trip.name}\nTotal group spend: ${fmt(total)} (converted from ${state.trip.currency} ${total.toFixed(2)})\n${person}: ${balanceText}\nSuggested transfers:\n${transferText}\nRate used: 1 ${state.trip.currency} = ${rate} ${quote}`;
+    return `Trip summary · ${state.trip.name}\nTotal group spend: ${fmt(total)} (converted from ${state.trip.currency} ${formatCurrencyValue(total, state.trip.currency)})\n${person}: ${balanceText}\nSuggested transfers:\n${transferText}\nRate used: 1 ${state.trip.currency} = ${rate} ${quote}`;
   }
   function updateFriendShare(row) {
     const message = friendShareMessage(row);
@@ -860,7 +877,7 @@
     const quote = $("[data-share-currency]", row).value;
     const person = row.dataset.sharePerson;
     const balance = amountValue(state.balances?.balances?.[person] || "");
-    const amount = Number.isFinite(rate) && rate > 0 ? `${quote} ${(Math.abs(balance) * rate).toFixed(2)} ${balance > 0 ? "owed to them" : balance < 0 ? "to pay" : "settled"}` : "Add a valid rate";
+    const amount = Number.isFinite(rate) && rate > 0 ? `${quote} ${formatCurrencyValue(Math.abs(balance) * rate, quote)} ${balance > 0 ? "owed to them" : balance < 0 ? "to pay" : "settled"}` : "Add a valid rate";
     $("[data-share-value]", row).textContent = amount;
     $("[data-copy-share]", row).disabled = !message;
   }
@@ -1089,7 +1106,7 @@
     $("#expense-dialog-title").textContent = editing ? "Edit expense" : "Add an expense";
     $("#save-expense-submit").innerHTML = editing ? "Save changes <span>→</span>" : "Save expense <span>→</span>";
     $("#expense-description").value = expense?.description || "";
-    $("#expense-amount").value = expense ? amountValue(expense.amount).toFixed(2) : "";
+    $("#expense-amount").value = expense ? String(amountValue(expense.amount)) : "";
     $("#expense-currency").value = expense?.amount?.slice(0, 3) || state.trip.currency;
     $("#expense-payer").innerHTML = state.trip.participants.map(person => `<option value="${escapeHtml(person)}" ${expense?.paid_by === person ? "selected" : ""}>${escapeHtml(person)}</option>`).join("");
     $("#expense-category").value = expense?.category || "food";
@@ -1097,7 +1114,7 @@
     updateExpenseDateDay();
     const splitNames = expense ? Object.keys(expense.split) : state.trip.participants;
     const shareValues = Object.values(expense?.split || {}).map(amountValue);
-    const isUnequal = shareValues.length > 1 && Math.max(...shareValues) - Math.min(...shareValues) > 0.0101;
+    const isUnequal = shareValues.length > 1 && Math.max(...shareValues) - Math.min(...shareValues) > 1 / 10 ** currencyDigits(expense?.amount?.slice(0, 3) || state.trip.currency) + 1e-8;
     const mode = isUnequal ? "custom" : "equal";
     $("#split-mode").value = mode;
     renderSplitPeople(expense?.split || null);
@@ -1114,7 +1131,7 @@
     const existingNames = existingShares ? Object.keys(existingShares) : state.trip.participants;
     $("#split-people").innerHTML = state.trip.participants.map(person => {
       const selected = existingNames.some(name => name.toLowerCase() === person.toLowerCase());
-      const shareValue = existingShares?.[person] ? amountValue(existingShares[person]).toFixed(2) : "";
+      const shareValue = existingShares?.[person] ? String(amountValue(existingShares[person])) : "";
       return `<label class="split-person"><input type="checkbox" data-person="${escapeHtml(person)}" ${selected ? "checked" : ""}><span>${escapeHtml(person)}</span>${custom ? `<input type="number" data-share="${escapeHtml(person)}" min="0" step="any" placeholder="${unit}" value="${splitMode === "custom" ? shareValue : ""}" aria-label="${escapeHtml(person)} ${unit}">` : ""}</label>`;
     }).join("");
   }
@@ -1214,7 +1231,9 @@
         if (inputValues.some(([, value]) => !Number.isFinite(value) || value < 0)) throw new Error("Enter a valid non-negative share for each selected person.");
         const sum = inputValues.reduce((total, [, value]) => total + value, 0);
         if (sum <= 0 || (splitMode === "percent" && Math.abs(sum - 100) > 0.001)) throw new Error(splitMode === "percent" ? "Selected percentages must add up to 100%." : "Enter a positive weight for at least one person.");
-        const totalMinor = Math.round(Number(body.amount) * 100);
+        const digits = currencyDigits(body.currency);
+        const scale = 10 ** digits;
+        const totalMinor = Math.round(Number(body.amount) * scale);
         const shares = {};
         const portions = inputValues.map(([person, value]) => {
           const exact = totalMinor * value / sum;
@@ -1222,7 +1241,7 @@
         });
         let centsLeft = totalMinor - portions.reduce((assigned, item) => assigned + item.minor, 0);
         [...portions].sort((a, b) => b.remainder - a.remainder).forEach(item => { if (centsLeft-- > 0) item.minor += 1; });
-        portions.forEach(({ person, minor }) => { if (minor > 0) shares[person] = (minor / 100).toFixed(2); });
+        portions.forEach(({ person, minor }) => { if (minor > 0) shares[person] = (minor / scale).toFixed(digits); });
         body.shares = shares;
       } else body.split_among = selected;
       queuedBody = body;
@@ -1315,20 +1334,41 @@
       showToast(`${name.trim()} added to the trip.`); await loadDashboard(); await openTrip(tripId);
     } catch (error) { showToast(error.message, true); }
   }
+  async function saveExport(blob, filename, mime) {
+    if (window.BudgetNative) {
+      if (blob.size > 20 * 1024 * 1024) throw new Error("This export exceeds the 20 MB Android save limit.");
+      const data = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(",")[1]);
+        reader.onerror = () => reject(new Error("Could not prepare the file."));
+        reader.readAsDataURL(blob);
+      });
+      const extension = mime === "text/csv" ? ".csv" : ".json";
+      filename = filename.slice(0, -extension.length).slice(0, 110) + extension;
+      window.BudgetNative.postMessage(JSON.stringify({ type: "download", filename, mime, data }));
+      showToast("Choose where to save the file.");
+      return;
+    }
+    if (navigator.userAgent.includes("BudgetSplitterAndroid/")) {
+      throw new Error("Update Android System WebView to save files in the app.");
+    }
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url; anchor.download = filename; anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast("Download started.");
+  }
   async function exportCsv() {
     try {
       const result = await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/export.csv`);
-      const url = URL.createObjectURL(new Blob([result.csv], { type: "text/csv;charset=utf-8" }));
-      const anchor = document.createElement("a"); anchor.href = url; anchor.download = result.filename || "trip-expenses.csv"; anchor.click(); URL.revokeObjectURL(url);
-      showToast("CSV export downloaded.");
+      await saveExport(new Blob([result.csv], { type: "text/csv;charset=utf-8" }), result.filename || "trip-expenses.csv", "text/csv");
     } catch (error) { showToast(error.message, true); }
   }
   async function exportBackup() {
     try {
       const data = await api(`/api/trips/${encodeURIComponent(state.trip.trip_id)}/backup`);
-      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
-      const anchor = document.createElement("a"); anchor.href = url; anchor.download = `${state.trip.name.replace(/[^\p{L}\p{N}-]+/gu, "-")}-backup.json`; anchor.click(); URL.revokeObjectURL(url);
-      showToast("Trip backup downloaded. Keep the file somewhere safe.");
+      await saveExport(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
+        `${state.trip.name.replace(/[^\p{L}\p{N}-]+/gu, "-")}-backup.json`, "application/json");
     } catch (error) { showToast(error.message, true); }
   }
   async function restoreBackupFile(file) {
@@ -1349,6 +1389,14 @@
     $("#print-report").classList.remove("hidden"); window.print();
   }
 
+  window.budgetSplitterSyncTheme = syncNativeTheme;
+  window.budgetSplitterHandleBack = () => {
+    const dialog = $("dialog[open]");
+    if (dialog) { dialog.close(); return true; }
+    if ($(".app-shell").classList.contains("mobile-nav-open")) { setMobileNav(false, true); return true; }
+    if (state.trip) { void returnDashboard(); return true; }
+    return false;
+  };
   $("#today-label").textContent = new Date().toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
   let savedTheme = "postcard";
   try { savedTheme = localStorage.getItem(themeStorageKey) || "postcard"; } catch { /* Use the default theme for this page. */ }
@@ -1528,8 +1576,24 @@
     $("#add-expense-button").disabled = true;
     $("#add-person-button").disabled = true;
     loadDashboard().catch(error => showToast(error.message, true));
-  } else if (!state.token) { showAuthPage(); setAuthMode("login"); }
-  else loadDashboard().then(acceptPendingInvite).catch(() => { state.token = ""; sessionStorage.removeItem("budget_splitter_token"); showAuthPage("Your session could not be restored. Please sign in again."); });
+  } else {
+    // A persistent, HttpOnly session cookie survives an Android process restart.
+    (async () => {
+      try {
+        const response = await fetch("/api/auth/me", {
+          headers: state.token ? { Authorization: `Bearer ${state.token}` } : {}
+        });
+        if (!response.ok) throw new Error("Sign in to continue.");
+        await loadDashboard();
+        await acceptPendingInvite();
+      } catch {
+        state.token = "";
+        sessionStorage.removeItem("budget_splitter_token");
+        showAuthPage();
+        setAuthMode("login");
+      }
+    })();
+  }
   let refreshingTrip = false;
   setInterval(() => {
     if (!refreshingTrip && state.trip && document.visibilityState === "visible" && !$("dialog[open]") &&

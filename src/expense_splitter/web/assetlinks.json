@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "app.budgetsplitter.mobile",
+      "sha256_cert_fingerprints": [
+        "9E:C0:3E:47:72:A0:FB:19:B1:4B:A4:37:4E:5F:E3:6E:33:50:28:97:60:C1:36:9B:F5:97:A2:86:85:29:3E:45"
+      ]
+    }
+  }
+]
