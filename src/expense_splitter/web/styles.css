@@ -214,3 +214,18 @@ body[data-theme] .about-signoff{border-top:1px solid var(--line);padding-top:12p
 body[data-theme] .profile-about-card{background:var(--shell-accent-soft);border-color:var(--line)}
 body[data-theme] .profile-about-icon,body[data-theme] .profile-about-arrow{color:var(--shell-accent)}
 @media(max-width:520px){body[data-theme] .about-content{padding:0 18px 19px}}
+
+/* Show the portrait at a readable size and link to the original image. */
+.founder-card{gap:17px}
+.founder-avatar{
+  width:132px;height:160px;flex:0 0 132px;border-radius:12px;
+  text-decoration:none;overflow:hidden;position:relative
+}
+.founder-avatar[href]{cursor:zoom-in}
+.founder-avatar[href]:focus-visible{outline:2px solid var(--shell-accent);outline-offset:3px}
+.founder-avatar img{object-fit:cover;object-position:45% 20%;transform:scale(1.55);transform-origin:45% 20%}
+.founder-copy .founder-photo-hint{margin-top:7px;font-size:10px;color:var(--muted)}
+@media(max-width:400px){
+  .founder-card{gap:11px;padding:10px}
+  .founder-avatar{width:100px;height:125px;flex-basis:100px}
+}

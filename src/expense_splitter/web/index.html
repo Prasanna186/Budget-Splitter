@@ -8,7 +8,7 @@
   <title>Budget Splitter</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/assets/app-icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/assets/styles.css?v=19">
+  <link rel="stylesheet" href="/assets/styles.css?v=20">
 </head>
 <body>
   <main id="auth-page" class="auth-page hidden" aria-labelledby="auth-title">
@@ -100,8 +100,8 @@
       <div class="about-content">
       <p class="about-description" id="about-description">A calmer way to plan trips, track shared costs, and settle up together.</p>
       <section class="founder-card hidden" id="founder-card">
-        <div class="founder-avatar" aria-hidden="true"><span id="founder-initial">✦</span><img id="founder-photo" class="hidden" alt=""></div>
-        <div class="founder-copy"><span class="eyebrow">BUILT BY</span><h3 id="founder-name"></h3><p id="founder-title"></p><p id="founder-bio" class="founder-bio hidden"></p></div>
+        <a class="founder-avatar" id="founder-photo-link" target="_blank" rel="noopener noreferrer"><span id="founder-initial" aria-hidden="true">✦</span><img id="founder-photo" class="hidden" alt=""></a>
+        <div class="founder-copy"><span class="eyebrow">BUILT BY</span><h3 id="founder-name"></h3><p id="founder-title"></p><p id="founder-photo-hint" class="founder-photo-hint hidden">Select the photo to view it full size ↗</p><p id="founder-bio" class="founder-bio hidden"></p></div>
       </section>
       <section id="founder-story" class="founder-story hidden"><h3>Why I built Budget Splitter</h3><ul id="founder-story-lines"></ul></section>
       <nav class="about-links hidden" id="about-links" aria-label="Founder links"></nav>
@@ -156,6 +156,6 @@
     <div class="modal-card receipt-card"><button class="modal-close" id="receipt-close" aria-label="Close">×</button><div class="eyebrow">RECEIPT</div><h2 id="receipt-caption">Expense receipt</h2><img id="receipt-image" alt="Expense receipt image"></div>
   </dialog>
 
-  <script src="/assets/app.js?v=20261215-founder-links" defer></script>
+  <script src="/assets/app.js?v=20261215-founder-portrait" defer></script>
 </body>
 </html>

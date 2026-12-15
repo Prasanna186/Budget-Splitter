@@ -276,10 +276,21 @@
       $("#founder-title").classList.toggle("hidden", !founderTitle);
       $("#founder-initial").textContent = founderName.slice(0, 1).toUpperCase() || "✦";
       const photo = $("#founder-photo");
+      const photoLink = $("#founder-photo-link");
+      const photoHint = $("#founder-photo-hint");
       photo.classList.add("hidden");
       photo.removeAttribute("src");
+      photoLink.removeAttribute("href");
+      photoLink.removeAttribute("aria-label");
+      photoHint.classList.add("hidden");
       if (/^\/assets\/founder-photo\.(jpg|jpeg|png|webp)$/.test(info.founder_photo_url || "")) {
-        photo.onload = () => photo.classList.remove("hidden");
+        photo.alt = `Portrait of ${founderName || "the founder"}`;
+        photo.onload = () => {
+          photo.classList.remove("hidden");
+          photoLink.href = info.founder_photo_url;
+          photoLink.setAttribute("aria-label", `View full photo of ${founderName || "the founder"} (opens in a new tab)`);
+          photoHint.classList.remove("hidden");
+        };
         photo.onerror = () => photo.classList.add("hidden");
         photo.src = info.founder_photo_url;
       }
